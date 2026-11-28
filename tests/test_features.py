@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""官方联网 / 图片链接 / 历史清理的离线测试。
+
+运行：
+    python -m unittest tests.test_features -v
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+import app  # noqa: E402
+
+
+def base_cfg(default: str = "deepseek") -> dict:
+    return {
+        "api_key": "sk-test",
+        "api_url": "https://api.deepseek.com/anthropic/v1/messages",
+        "model": "deepseek-flash",
+        "max_tokens": 600,
+        "timeout": 25,
+        "system_prompt": "测试",
+        "web_search": True,
+        "web_search_max_uses": 2,
+        "image_result_max": 2,
+        "image_thumb_px": 220,
+        "image_fetch_timeout": 5,
+        "image_search": "bing",
+        "image_search_max": 2,
+        "image_search_timeout": 6,
+        "search_default": default,
+        "search_providers": {
+            "deepseek": {"type": "deepseek", "label": "官方"},
+            "tavily": {"type": "tavily", "api_key": "tvly-test",
+                       "base_url": "https://api.tavily.com"},
+            "exa": {"type": "exa", "api_key": "", "base_url": "https://api.exa.ai"},
+        },
+        "proxy": "",
+    }
+
+
+def user_msg(text: str = "今天北京天气怎么样？") -> list:
+    return [{"role": "user", "content": [{"type": "text", "text": text}]}]
+
+
+class FeatureTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_data = app.DATA_DIR
+        self.old_image = app.IMAGE_DIR
+        app.DATA_DIR = Path(self.tmp.name)
+        app.IMAGE_DIR = app.DATA_DIR / "images"
+
+    def tearDown(self) -> None:
+        app.DATA_DIR = self.old_data
+        app.IMAGE_DIR = self.old_image
+        self.tmp.cleanup()
+
+    def test_official_uses_server_tools_and_citations(self):
+        calls = []
+        blocks = [{
+            "type": "text",
+            "text": "今天晴。",
+            "citations": [
+                {"url": "https://example.com/a", "title": "A"},
+                {"url": "https://example.com/b", "title": "B"},
+                {"url": "https://example.com/c", "title": "C"},
+            ],
+        }]
+
+        def fake_post(cfg, payload):
+            calls.append(payload)
+            return blocks, None
+
+        with mock.patch.object(app, "post_messages", side_effect=fake_post):
+            reply, err, added = app.call_deepseek(
+                base_cfg("deepseek"), user_msg(), source="deepseek")
+
+        self.assertIsNone(err)
+        self.assertEqual(reply, "今天晴。")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["tools"], app.official_tool_definitions())
+        self.assertEqual(calls[0]["thinking"], {"type": "disabled"})
+        self.assertNotIn("web_search", [t.get("name") for t in calls[0]["tools"]])
+        self.assertEqual(len(added[0]["sources"]), 2)
+        self.assertNotIn("tool_use", [b.get("type") for b in added[0]["content"]])
+
+    def test_official_history_drops_custom_tool_blocks(self):
+        calls = []
+        history = [
+            {"role": "user", "content": [{"type": "text", "text": "旧问题"}]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "web_search",
+                 "input": {"query": "旧"}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "旧结果"},
+            ]},
+            {"role": "assistant", "content": [{"type": "text", "text": "旧回答"}]},
+            {"role": "user", "content": [{"type": "text", "text": "新问题"}]},
+        ]
+
+        def fake_post(cfg, payload):
+            calls.append(payload)
+            return [{"type": "text", "text": "新回答"}], None
+
+        with mock.patch.object(app, "post_messages", side_effect=fake_post):
+            reply, err, _ = app.call_deepseek(base_cfg("deepseek"), history,
+                                              source="deepseek")
+
+        self.assertIsNone(err)
+        self.assertEqual(reply, "新回答")
+        flat = [b.get("type") for m in calls[0]["messages"] for b in m["content"]]
+        self.assertNotIn("tool_use", flat)
+        self.assertNotIn("tool_result", flat)
+        self.assertIn("text", flat)
+
+    def test_custom_provider_keeps_client_tool_loop(self):
+        calls = []
+
+        def fake_post(cfg, payload):
+            calls.append(payload)
+            if len(calls) == 1:
+                return [{"type": "tool_use", "id": "t1", "name": "web_search",
+                         "input": {"query": "北京天气"}}], None
+            return [{"type": "text", "text": "晴。"}], None
+
+        with mock.patch.object(app, "post_messages", side_effect=fake_post), \
+                mock.patch.object(app, "run_search", return_value=("搜索结果", None)):
+            reply, err, added = app.call_deepseek(
+                base_cfg("tavily"), user_msg(), source="tavily")
+
+        self.assertIsNone(err)
+        self.assertEqual(reply, "晴。")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["tools"][0]["name"], "web_search")
+        self.assertEqual(calls[1]["messages"][-1]["content"][0]["type"], "tool_result")
+
+    def test_custom_history_drops_official_blocks(self):
+        history = [
+            {"role": "user", "content": [{"type": "text", "text": "旧问题"}]},
+            {"role": "assistant", "content": [
+                {"type": "server_tool_use", "id": "s1", "name": "deepseek_web_search",
+                 "input": {"action": "search", "queries": ["旧"]}},
+                {"type": "web_search_tool_result", "tool_use_id": "s1", "content": []},
+                {"type": "text", "text": "旧回答"},
+            ]},
+            {"role": "user", "content": [{"type": "text", "text": "新问题"}]},
+        ]
+        calls = []
+
+        def fake_post(cfg, payload):
+            calls.append(payload)
+            return [{"type": "text", "text": "新回答"}], None
+
+        with mock.patch.object(app, "post_messages", side_effect=fake_post):
+            app.call_deepseek(base_cfg("tavily"), history, source="tavily")
+
+        flat = [b.get("type") for m in calls[0]["messages"] for b in m["content"]]
+        self.assertNotIn("server_tool_use", flat)
+        self.assertNotIn("web_search_tool_result", flat)
+        self.assertIn("text", flat)
+
+    def test_selectable_and_resolve(self):
+        cfg = base_cfg("deepseek")
+        cfg["search_providers"]["exa"]["api_key"] = "exa-test"
+        self.assertEqual(app.selectable_providers(cfg), ["deepseek", "tavily", "exa"])
+        self.assertEqual(app.resolve_source(cfg, "exa"), "exa")
+        self.assertEqual(app.resolve_source(cfg, "off"), "off")
+        cfg["search_providers"]["tavily"]["api_key"] = ""
+        self.assertEqual(app.selectable_providers(cfg), ["deepseek", "exa"])
+        self.assertEqual(app.resolve_source(cfg, "tavily"), "deepseek")
+
+    def test_image_url_and_short_ref(self):
+        url = "https://example.com/pic.jpg"
+        self.assertEqual(app.valid_image_url(url), url)
+        self.assertIsNone(app.valid_image_url("javascript:alert(1)"))
+        self.assertIsNone(app.valid_image_url("ftp://example.com/a.jpg"))
+        ident = app.save_image_ref(url)
+        self.assertRegex(ident, r"^[a-f0-9]{16}$")
+        self.assertEqual(app.load_image_url(ident), url)
+        self.assertIsNone(app.load_image_url("../../etc/passwd"))
+        content = app.build_user_content("看看图", url)
+        self.assertEqual(content[1]["type"], "image")
+        self.assertEqual(content[1]["source"], {"type": "url", "url": url})
+
+    def test_official_provider_needs_no_search_key(self):
+        cfg = base_cfg("deepseek")
+        for sp in cfg["search_providers"].values():
+            sp["api_key"] = ""
+        self.assertEqual(app.selectable_providers(cfg), ["deepseek"])
+        self.assertEqual(app.resolve_source(cfg, ""), "deepseek")
+
+    def test_official_search_ignores_max_uses(self):
+        calls = []
+
+        def fake_post(cfg, payload):
+            calls.append(payload)
+            return [{"type": "text", "text": "答"}], None
+
+        cfg = base_cfg("deepseek")
+        cfg["web_search_max_uses"] = 0
+        with mock.patch.object(app, "post_messages", side_effect=fake_post):
+            app.call_deepseek(cfg, user_msg(), source="deepseek")
+
+        self.assertEqual(calls[0]["tools"], app.official_tool_definitions())
+
+    def test_official_history_keeps_official_blocks(self):
+        history = [
+            {"role": "user", "content": [{"type": "text", "text": "旧问题"}]},
+            {"role": "assistant", "content": [
+                {"type": "server_tool_use", "id": "s1", "name": "deepseek_web_search",
+                 "input": {"action": "search", "queries": ["旧"]}},
+                {"type": "web_search_tool_result", "tool_use_id": "s1", "content": []},
+                {"type": "text", "text": "旧回答"},
+            ]},
+            {"role": "user", "content": [{"type": "text", "text": "新问题"}]},
+        ]
+        calls = []
+
+        def fake_post(cfg, payload):
+            calls.append(payload)
+            return [{"type": "text", "text": "新回答"}], None
+
+        with mock.patch.object(app, "post_messages", side_effect=fake_post):
+            app.call_deepseek(base_cfg("deepseek"), history, source="deepseek")
+
+        flat = [b.get("type") for m in calls[0]["messages"] for b in m["content"]]
+        self.assertIn("server_tool_use", flat)
+        self.assertIn("web_search_tool_result", flat)
+
+    def test_render_image_and_sources(self):
+        records = [
+            {"role": "user", "content": [{"type": "text", "text": "看图"}],
+             "image_id": "a" * 16},
+            {"role": "assistant", "content": [{"type": "text", "text": "猫"}],
+             "sources": [{"url": "https://example.com/ref", "title": "参考"}]},
+        ]
+        body, count = app.render_messages(records, 6)
+        self.assertEqual(count, 2)
+        self.assertIn('src="/i/' + "a" * 16, body)
+        self.assertIn("来源：", body)
+        self.assertIn("https://example.com/ref", body)
+
+    def test_save_config_keeps_official_provider(self):
+        cfg_path = app.DATA_DIR / "config.json"
+        with mock.patch.object(app, "CONFIG_FILE", cfg_path):
+            app.save_config("sk-new")
+        saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["api_key"], "sk-new")
+        self.assertEqual(saved["search_providers"]["deepseek"]["type"], "deepseek")
+        self.assertEqual(saved["search_default"], "deepseek")
+
+    # ------------------------------------------------ 搜索结果配图
+
+    def test_extract_images_filters_and_limits(self):
+        blocks = [
+            {"type": "server_tool_use", "kind": "image_search",
+             "name": "deepseek_web_search", "input": {"action": "search", "queries": []}},
+            {"type": "web_search_tool_result", "kind": "image_search", "content": [
+                {"type": "web_search_result", "title": "猫1",
+                 "url": "https://a.com/1", "image_url": "https://img.example.com/1.jpg"},
+                {"type": "web_search_result", "title": "坏链",
+                 "url": "https://a.com/2", "image_url": "javascript:alert(1)"},
+                {"type": "web_search_result", "title": "重复",
+                 "url": "https://a.com/3", "image_url": "https://img.example.com/1.jpg"},
+                {"type": "web_search_result", "title": "猫2",
+                 "url": "https://a.com/4", "image_url": "https://img.example.com/2.jpg"},
+                {"type": "web_search_result", "title": "猫3",
+                 "url": "https://a.com/5", "image_url": "https://img.example.com/3.jpg"},
+            ]},
+            {"type": "web_search_tool_result", "kind": "search", "content": [
+                {"type": "web_search_result", "title": "网页", "url": "https://a.com/x"},
+            ]},
+            {"type": "text", "text": "答"},
+        ]
+        urls = [i["url"] for i in app.extract_images(blocks, 2)]
+        self.assertEqual(urls, ["https://img.example.com/1.jpg",
+                                "https://img.example.com/2.jpg"])
+        self.assertEqual(app.extract_images(blocks, 0), [])
+        err = [{"type": "web_search_tool_result", "content": [
+            {"type": "web_search_tool_result_error", "error_code": "unavailable"}]}]
+        self.assertEqual(app.extract_images(err, 2), [])
+        self.assertEqual(app.extract_images(
+            [{"type": "web_search_tool_result", "content": {"a": 1}}], 2), [])
+
+    def test_collect_result_images_saves_refs(self):
+        blocks = [{"type": "web_search_tool_result", "kind": "image_search", "content": [
+            {"type": "web_search_result", "title": "猫",
+             "url": "https://a.com/1", "image_url": "https://img.example.com/1.jpg"},
+        ]}]
+        cfg = base_cfg("deepseek")
+        with mock.patch.object(app, "queue_thumb") as queued:
+            idents = app.collect_result_images(cfg, blocks)
+        self.assertEqual(len(idents), 1)
+        self.assertEqual(app.load_image_url(idents[0]), "https://img.example.com/1.jpg")
+        queued.assert_called_once()
+        cfg["image_result_max"] = 0
+        self.assertEqual(app.collect_result_images(cfg, blocks), [])
+
+    def test_image_switch_off_stops_all_images(self):
+        """页面上的「图：关」必须连官方结果图一起停掉，且能再点回来。"""
+        blocks = [
+            {"type": "web_search_tool_result", "kind": "image_search", "content": [
+                {"type": "web_search_result", "title": "猫",
+                 "url": "https://a.com/1", "image_url": "https://img.example.com/1.jpg"},
+            ]},
+            {"type": "text", "text": "图来了"},
+        ]
+        cfg = base_cfg("deepseek")
+        # 语义：空/on = 开，off = 关
+        self.assertTrue(app.image_on(cfg, ""))
+        self.assertTrue(app.image_on(cfg, "on"))
+        self.assertFalse(app.image_on(cfg, "off"))
+
+        with mock.patch.object(app, "post_messages", return_value=(blocks, None)), \
+                mock.patch.object(app, "queue_thumb") as queued:
+            reply, err, added = app.call_deepseek(cfg, user_msg(), source="deepseek",
+                                                  want_images=False)
+        self.assertIsNone(err)
+        self.assertEqual(reply, "图来了")
+        self.assertNotIn("images", added[0])
+        queued.assert_not_called()
+        self.assertEqual(app.collect_result_images(cfg, blocks, enabled=False), [])
+
+        # 关掉时「开」是链接，开着时「关」是链接——否则关了就回不来
+        bar_off = app.render_image_bar(cfg, "off")
+        self.assertIn("<b>关</b>", bar_off)
+        self.assertIn('href="/?img=on"', bar_off)
+        bar_on = app.render_image_bar(cfg, "on")
+        self.assertIn("<b>开</b>", bar_on)
+        self.assertIn('href="/?img=off"', bar_on)
+
+        # 一条配图能力都没配时不给假按钮
+        cfg["image_search"] = "off"
+        cfg["image_result_max"] = 0
+        self.assertFalse(app.image_capable(cfg))
+        self.assertEqual(app.render_image_bar(cfg, ""), "")
+
+    def test_call_official_records_images(self):
+        blocks = [
+            {"type": "web_search_tool_result", "kind": "image_search", "content": [
+                {"type": "web_search_result", "title": "猫",
+                 "url": "https://a.com/1", "image_url": "https://img.example.com/1.jpg"},
+            ]},
+            {"type": "text", "text": "这看起来像一只猫。"},
+        ]
+        with mock.patch.object(app, "post_messages", return_value=(blocks, None)), \
+                mock.patch.object(app, "queue_thumb"):
+            reply, err, added = app.call_deepseek(base_cfg("deepseek"), user_msg(),
+                                                  source="deepseek")
+        self.assertIsNone(err)
+        self.assertEqual(reply, "这看起来像一只猫。")
+        self.assertEqual(added[0]["images"],
+                         [app.image_id("https://img.example.com/1.jpg")])
+
+    def test_render_search_images(self):
+        ident = "b" * 16
+        records = [{"role": "assistant", "content": [{"type": "text", "text": "图来了"}],
+                    "images": [ident]}]
+        body, _ = app.render_messages(records, 6)
+        self.assertIn('src="/i/' + ident, body)
+        self.assertIn("?full=1", body)
+        self.assertIn("搜索结果图", body)
+
+    def test_thumb_shrink_makes_small_jpeg(self):
+        if not app.imgproc.HAVE_PIL:
+            self.skipTest("未安装 Pillow")
+        import io
+
+        from PIL import Image
+        im = Image.new("RGB", (1600, 1200), (200, 40, 40))
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        out = app.imgproc.shrink(buf.getvalue(), width=220)
+        self.assertIsNotNone(out)
+        self.assertLess(len(out), 60000)
+        self.assertEqual(out[:2], b"\xff\xd8")
+        thumb = Image.open(io.BytesIO(out))
+        self.assertEqual(thumb.width, 220)
+        self.assertFalse(thumb.info.get("progressive", False))
+        self.assertIsNone(app.imgproc.shrink(b"not-an-image"))
+
+    def test_no_pillow_degrades_without_crash(self):
+        """装不上 Pillow 时必须安静退化，不能让服务报错。"""
+        with mock.patch.object(app.imgproc, "HAVE_PIL", False):
+            self.assertIsNone(app.fetch_and_thumb(
+                "https://img.example.com/1.jpg", base_cfg("deepseek"), "a" * 16))
+            with mock.patch.object(app, "_THUMB_QUEUE") as q:
+                app.queue_thumb("a" * 16, "https://img.example.com/1.jpg",
+                                base_cfg("deepseek"))
+                q.put.assert_not_called()
+
+
+    # ------------------------------------------------ 文字提问配图（Bing）
+    def test_wants_images_keywords(self):
+        cfg = base_cfg("deepseek")
+        self.assertTrue(app.wants_images(cfg, "帮我找几张猫的图片"))
+        self.assertTrue(app.wants_images(cfg, "来几张赛博朋克插画"))
+        self.assertTrue(app.wants_images(cfg, "发一张海边壁纸"))
+        self.assertFalse(app.wants_images(cfg, "今天北京天气怎么样"))
+        # 「地图」「图书」不能因为含「图」字被误判
+        self.assertFalse(app.wants_images(cfg, "帮我看看世界地图"))
+        self.assertFalse(app.wants_images(cfg, "推荐几本图书"))
+
+    def test_wants_images_config_override(self):
+        cfg = base_cfg("deepseek")
+        cfg["image_search_keywords"] = ["猫"]
+        self.assertTrue(app.wants_images(cfg, "来点猫"))
+        self.assertFalse(app.wants_images(cfg, "发几张壁纸"))
+
+    def _mock_bing(self, page: str):
+        """把 build_opener 换成返回固定 HTML 的假 opener。"""
+        class _Resp:
+            def __init__(self, data: bytes):
+                self._data = data
+
+            def read(self, n: int = -1) -> bytes:
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class _Opener:
+            def __init__(self, data: bytes):
+                self._data = data
+                self.urls: list[str] = []
+
+            def open(self, req, timeout=None):
+                self.urls.append(getattr(req, "full_url", ""))
+                return _Resp(self._data)
+
+        return _Opener(page.encode("utf-8"))
+
+    def test_bing_parse_dedup_and_limit(self):
+        cfg = base_cfg("deepseek")
+        page = (
+            '<a m="{&quot;murl&quot;:&quot;https://a.com/1.jpg&quot;}"></a>'
+            '<a m="{&quot;murl&quot;:&quot;https://a.com/1.jpg&quot;}"></a>'
+            '<a m="{&quot;murl&quot;:&quot;https://a.com/2.jpg&quot;}"></a>'
+            '<a m="{&quot;murl&quot;:&quot;javascript:alert(1)&quot;}"></a>'
+            '<a m="{&quot;murl&quot;:&quot;https://a.com/3.jpg&quot;}"></a>'
+        )
+        opener = self._mock_bing(page)
+        with mock.patch.object(app, "build_opener", return_value=opener):
+            hits = app.bing_image_search(cfg, "猫", 2)
+        self.assertEqual([h["url"] for h in hits], ["https://a.com/1.jpg", "https://a.com/2.jpg"])
+        self.assertIn("q=", opener.urls[0])
+
+    def test_bing_disabled_and_failures(self):
+        cfg = base_cfg("deepseek")
+        cfg["image_search"] = "off"
+        self.assertEqual(app.bing_image_search(cfg, "猫", 2), [])
+
+        cfg2 = base_cfg("deepseek")
+        cfg2["image_search"] = "bing"
+        with mock.patch.object(app, "build_opener", side_effect=OSError("boom")):
+            self.assertEqual(app.bing_image_search(cfg2, "猫", 2), [])
+        # 没有 murl 的页面 → 空列表，不抛错
+        with mock.patch.object(app, "build_opener", return_value=self._mock_bing("<html></html>")):
+            self.assertEqual(app.bing_image_search(cfg2, "猫", 2), [])
+
+    def test_supplementary_images_gating(self):
+        cfg = base_cfg("deepseek")
+        cfg["image_search"] = "bing"
+        fake = [{"url": "https://a.com/1.jpg", "title": "猫"}]
+        with mock.patch.object(app, "bing_image_search", return_value=fake), \
+             mock.patch.object(app, "save_image_ref", return_value="c" * 16), \
+             mock.patch.object(app, "queue_thumb") as q:
+            self.assertEqual(app.supplementary_images(cfg, "帮我找几张猫的图片", False), ["c" * 16])
+            q.assert_called_once()
+            # 用户已贴图 → 不补
+            self.assertEqual(app.supplementary_images(cfg, "帮我找几张猫的图片", True), [])
+            # 没命中触发词 → 不搜
+            self.assertEqual(app.supplementary_images(cfg, "今天天气", False), [])
+
+    def test_source_bar_visible_with_single_provider(self):
+        """只有一个来源时也必须显示「官方 / 关」，否则用户看不到搜索方式。"""
+        cfg = base_cfg("deepseek")
+        for sp in cfg["search_providers"].values():
+            sp["api_key"] = ""
+        bar = app.render_source_bar(cfg, "")
+        self.assertIn("搜：", bar)
+        self.assertIn("/?src=off", bar)
+        self.assertIn("<b>", bar)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,28 @@
+[Unit]
+Description=NokiaWeb - 极简 AI 对话页（Opera Mini 兼容）
+Documentation=file:///opt/nokiaweb/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 建议换成专用的低权限账户，别用 root
+User=nokiaweb
+Group=nokiaweb
+WorkingDirectory=/opt/nokiaweb
+ExecStart=/usr/bin/python3 /opt/nokiaweb/src/app.py --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=3
+
+# 只允许写 data/，其余目录只读
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/nokiaweb/data
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

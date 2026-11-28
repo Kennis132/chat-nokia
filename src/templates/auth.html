@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>{{CSS}}</style>
+</head>
+<body>
+<p class="bar">AI 对话</p>
+{{NOTICE}}
+<form method="post" action="/auth">
+<p>请输入访问口令：</p>
+<p><input type="password" name="code" value="" maxlength="32" autocomplete="off"></p>
+<p><input type="submit" value="进入"></p>
+</form>
+<p class="hint">这是私有服务，需要口令才能使用。</p>
+</body>
+</html>

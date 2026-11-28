@@ -1,0 +1,44 @@
+{
+  "api_key": "",
+  "api_url": "https://api.deepseek.com/anthropic/v1/messages",
+  "model": "deepseek-flash",
+  "max_tokens": 600,
+  "timeout": 25,
+  "visible_messages": 6,
+  "web_search": true,
+  "web_search_max_uses": 2,
+  "image_result_max": 2,
+  "image_thumb_px": 220,
+  "image_fetch_timeout": 5,
+  "image_search": "bing",
+  "image_search_max": 2,
+  "image_search_timeout": 6,
+  "search_default": "deepseek",
+  "search_providers": {
+    "deepseek": {
+      "type": "deepseek",
+      "label": "官方"
+    },
+    "tavily": {
+      "type": "tavily",
+      "base_url": "https://api.tavily.com",
+      "api_key": "",
+      "model": "tavily",
+      "timeout_s": 20,
+      "max_results": 5,
+      "search_depth": "basic"
+    },
+    "exa": {
+      "type": "exa",
+      "base_url": "https://api.exa.ai",
+      "api_key": "",
+      "model": "exa",
+      "timeout_s": 20,
+      "max_results": 5,
+      "search_type": "auto",
+      "max_characters": 1000
+    }
+  },
+  "access_code": "",
+  "proxy": ""
+}

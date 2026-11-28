@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>{{CSS}}</style>
+</head>
+<body>
+<p class="bar">与爱丽丝对话 · 共 {{COUNT}} 条</p>
+{{NOTICE}}
+<div class="stream">
+{{MESSAGES}}
+</div>
+<form method="post" action="/send">
+<p><input type="text" name="message" value="" maxlength="{{MAX_INPUT}}"></p>
+<p class="hint">图片链接（可选，http/https）</p>
+<p><input type="text" name="image" value="" maxlength="{{MAX_IMAGE}}"></p>
+<p><input type="submit" value="发送"></p>
+</form>
+<p class="bar">会话：<b>{{SESSION_NAME}}</b> · <a href="/sessions">切换</a> · <a href="/new">新建</a> · <a href="{{LINK_KEY}}">更换 Key</a></p>
+{{SOURCE_BAR}}
+{{IMAGE_BAR}}
+</body>
+</html>

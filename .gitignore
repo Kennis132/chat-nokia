@@ -1,0 +1,35 @@
+# 运行时数据：含 API Key、访问口令、Kenny 的聊天记录与图片缓存，绝不入库
+/data/
+/dist/
+/logs/
+
+# 本机手工备份（覆盖/功能改动前留下，含旧配置与临时文件）
+/.overlay-backup-*/
+/.feature*-backup-*/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 日志、进程与临时文件
+*.log
+*.pid
+*.tmp
+*.swp
+*.bak
+*.bak[0-9]*
+.DS_Store
+Thumbs.db
+
+# 打包产物
+*.zip
+
+# 测试产生的页面快照（含真实对话内容）
+/tests/_last_chat_page.html
+
+# 编辑器
+.idea/
+.vscode/

@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>{{CSS}}</style>
+</head>
+<body>
+<p class="bar">AI 对话</p>
+{{NOTICE}}
+<form method="post" action="{{ACTION}}">
+<input type="hidden" name="sid" value="{{SID}}">
+<p>请输入 DeepSeek API Key：</p>
+<p><input type="password" name="api_key" value="" maxlength="120" autocomplete="off"></p>
+<p><input type="submit" value="保存并开始"></p>
+</form>
+<p class="hint">Key 只保存在本机 data/config.json，不会上传到别处。</p>
+<p class="hint">提示：在 Opera Mini 上输入时，Key 会先经过 Opera 的转码服务器。更安全的做法是在本机电脑的浏览器上完成首次输入。</p>
+</body>
+</html>

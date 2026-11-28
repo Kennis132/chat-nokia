@@ -1,0 +1,53 @@
+# ============================================================
+#  NokiaWeb 的 frp 客户端配置示例
+#
+#  拓扑：
+#    功能机 Opera Mini → Opera 转码服务器(海外) → frps(你的公网服务器)
+#                                                   ↓
+#                                            frpc → 本机 127.0.0.1:8000
+#
+#  app.py 绑 127.0.0.1 就够了，不用绑 0.0.0.0：frpc 与本服务同机时
+#  走回环网络转发，更安全。
+#
+#  frp 0.52 及以上用 TOML（本文件默认写法）；
+#  0.51 及更早版本是 INI 格式，见文件末尾。
+# ============================================================
+
+serverAddr = "换成你的 frps 地址"
+serverPort = 7000
+auth.token = "换成你的 frp token"
+
+# ---- 方案一：TCP 转发（最通用，frps 那边不用配域名）----------
+# 启动后访问 http://你的frps地址:18000/
+[[proxies]]
+name = "nokiaweb"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8000
+remotePort = 18000
+
+# ---- 方案二：HTTP 转发（需要域名 + frps 配 vhostHTTPPort）----
+# 取消下面的注释即可启用；两种方案可以同时开。
+#
+# [[proxies]]
+# name = "nokiaweb-http"
+# type = "http"
+# localIP = "127.0.0.1"
+# localPort = 8000
+# customDomains = ["ai.example.com"]
+
+
+# ============================================================
+#  附：frp 0.51 及更早版本的 INI 写法
+# ============================================================
+#
+# [common]
+# server_addr = 换成你的 frps 地址
+# server_port = 7000
+# token = 换成你的 frp token
+#
+# [nokiaweb]
+# type = tcp
+# local_ip = 127.0.0.1
+# local_port = 8000
+# remote_port = 18000
