@@ -346,6 +346,39 @@ class FeatureTests(unittest.TestCase):
         self.assertFalse(app.image_capable(cfg))
         self.assertEqual(app.render_image_bar(cfg, ""), "")
 
+    def test_image_hint_reaches_system(self):
+        """先搜后答：system 必须带「末尾会附 N 张图」，模型才不会否认能发图。"""
+        cfg = base_cfg("deepseek")
+        note = app.image_notice(2)
+        self.assertIn("2 张", note)
+        self.assertIn("绝不要声称自己不能发图", note)
+        self.assertEqual(app.image_notice(0), "")
+        self.assertEqual(app.image_notice(-1), "")
+
+        seen = {}
+
+        def fake_post(cfg_, payload):
+            seen["system"] = payload.get("system")
+            return [{"type": "text", "text": "图在下面"}], None
+
+        with mock.patch.object(app, "post_messages", side_effect=fake_post):
+            reply, err, _ = app.call_deepseek(cfg, user_msg(), source="deepseek",
+                                              system_suffix=note)
+        self.assertIsNone(err)
+        self.assertEqual(reply, "图在下面")
+        self.assertIn(cfg["system_prompt"], seen["system"])
+        self.assertIn("末尾会自动附上 2 张", seen["system"])
+
+    def test_search_supplementary_respects_switch(self):
+        """贴了图不补搜；没命中触发词不搜；命中且没贴图才搜。"""
+        cfg = base_cfg("deepseek")
+        hit = [{"url": "https://img.example.com/1.jpg", "title": "猫"}]
+        with mock.patch.object(app, "bing_image_search", return_value=hit) as bing:
+            self.assertEqual(len(app.search_supplementary(cfg, "来几张猫的图片", False)), 1)
+            self.assertEqual(app.search_supplementary(cfg, "来几张猫的图片", True), [])
+            self.assertEqual(app.search_supplementary(cfg, "你好", False), [])
+            self.assertEqual(bing.call_count, 1)
+
     def test_call_official_records_images(self):
         blocks = [
             {"type": "web_search_tool_result", "kind": "image_search", "content": [
@@ -362,6 +395,31 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(reply, "这看起来像一只猫。")
         self.assertEqual(added[0]["images"],
                          [app.image_id("https://img.example.com/1.jpg")])
+
+    def test_image_query_strips_fillers(self):
+        """整句丢给 Bing 会被带到推荐位，必须压成关键词。"""
+        cfg = base_cfg("deepseek")
+        self.assertEqual(app.image_query(cfg, "来几张柴犬的图片"), "柴犬")
+        self.assertEqual(app.image_query(cfg, "给我找一些猫的照片"), "猫")
+        self.assertEqual(app.image_query(cfg, "贴一张柯基的壁纸"), "柯基")
+        self.assertEqual(app.image_query(cfg, "搜图：秋天的富士山"), "秋天的富士山")
+        self.assertEqual(app.image_query(cfg, "你好"), "你好")
+
+    def test_image_url_signature_with_access_code(self):
+        """带口令时图片链接必须自带签名——Opera 转码抓 <img> 不带 Cookie。"""
+        cfg = {"access_code": "abc123"}
+        ident = "a" * 16
+        url = app.image_url(cfg, ident)
+        self.assertTrue(url.startswith("/i/" + ident + "?t="))
+        token = url.split("?t=")[1]
+        self.assertTrue(app.image_token_ok(cfg, ident, token))
+        self.assertFalse(app.image_token_ok(cfg, ident, "0" * 16))
+        self.assertFalse(app.image_token_ok(cfg, ident, ""))
+        self.assertFalse(app.image_token_ok(cfg, "b" * 16, token))
+        self.assertIn("?full=1&t=", app.image_url(cfg, ident, full=True))
+        # 未启用口令时保持原样，不加参数
+        self.assertEqual(app.image_url({}, ident), "/i/" + ident)
+        self.assertEqual(app.image_url({}, ident, True), "/i/" + ident + "?full=1")
 
     def test_render_search_images(self):
         ident = "b" * 16

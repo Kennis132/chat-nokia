@@ -19,6 +19,7 @@ import argparse
 import base64
 import copy
 import hashlib
+import hmac
 import html
 import json
 import os
@@ -101,9 +102,9 @@ DEFAULT_CONFIG = {
     "image_search_max": 2,         # 单条回答最多补几张
     "image_search_timeout": 6,     # 抓 Bing 图片结果的超时（秒）
     "image_search_keywords": [
-        "图片", "照片", "壁纸", "头像", "插画", "海报", "表情包",
-        "搜图", "找图", "来几张", "配图", "图集", "动图", "摄影",
-    ],
+    "图片", "照片", "壁纸", "头像", "插画", "海报", "表情包",
+    "搜图", "找图", "贴图", "来几张", "配图", "图集", "动图", "摄影",
+],
     # 多个搜索来源：键是内部名（也用于网页上的 ?src= 切换），type 决定走哪条链路。
     # 所有参数都在这里，**不硬编码进代码**；环境变量可覆盖，见 apply_search_env。
     # 内置来源：deepseek（官方服务端工具，无需搜索 Key）/ tavily / exa。
@@ -468,6 +469,36 @@ def auth_token(code: str) -> str:
     ).hex()[:40]
 
 
+def image_token(cfg: dict, ident: str) -> str:
+    """图片 URL 的签名，解决「带口令时真机看不到图」。
+
+    Opera Mini 的图片是转码服务器去抓的，**不带本站 Cookie**；`/i/` 又要鉴权，
+    于是 `<img>` 收到的是口令页 HTML，屏上一个破图/色块。
+    所以渲染时把 HMAC(口令, 图片 ID) 拼进 URL，让服务端认链接本身。
+    未启用口令时返回空串，URL 保持原样。
+    """
+    secret = (cfg.get("access_code") or "").strip()
+    if not secret:
+        return ""
+    return hmac.new(secret.encode("utf-8"), ident.encode("utf-8"),
+                    hashlib.sha256).hexdigest()[:16]
+
+
+def image_token_ok(cfg: dict, ident: str, token: str) -> bool:
+    """校验图片 URL 上的签名；未启用口令时没有签名，直接拒绝。"""
+    want = image_token(cfg, ident)
+    return bool(want) and bool(token) and hmac.compare_digest(want, token)
+
+
+def image_url(cfg: dict, ident: str, full: bool = False) -> str:
+    """图片地址：/i/<id>[?full=1][&t=签名]。链接属性里的 & 写裸 &（Mini 不解码实体）。"""
+    query = "full=1" if full else ""
+    token = image_token(cfg, ident)
+    if token:
+        query = (query + "&" if query else "") + "t=" + token
+    return f"/i/{ident}" + ("?" + query if query else "")
+
+
 def build_cookie(name: str, value: str, max_age: int = COOKIE_MAX_AGE) -> str:
     """拼 Set-Cookie 头。
 
@@ -767,11 +798,15 @@ def collect_result_images(cfg: dict, blocks: list, enabled: bool = True) -> list
 
 BING_IMAGE_URL = "https://cn.bing.com/images/search"
 
+# Bing 中国站会把某些整句查询带进自家推荐位，返回 bcebos 上的装饰图/图标，
+# 与查询毫无关系。这几个域名下的结果一律丢掉。
+BAD_IMAGE_HOSTS = ("selfpage-gips.cdn.bcebos.com",)
+
 # 文字提问配图的触发词。**故意不放单独的「图」字**——「地图」「图书」「图表」会被误伤。
 # 可用配置 image_search_keywords 覆盖。
 IMAGE_INTENT_WORDS = (
     "图片", "照片", "壁纸", "头像", "插画", "海报", "表情包",
-    "搜图", "找图", "来几张", "配图", "图集", "动图", "摄影",
+    "搜图", "找图", "贴图", "来几张", "配图", "图集", "动图", "摄影",
 )
 
 
@@ -781,6 +816,38 @@ def wants_images(cfg: dict, text: str) -> bool:
     if not isinstance(words, list) or not words:
         words = IMAGE_INTENT_WORDS
     return any(isinstance(w, str) and w and w in text for w in words)
+
+
+# 口语填充词：整句丢给 Bing 会被带到推荐位（实测「来几张柴犬的图片」返回的是
+# bcebos 上的装饰图，只有「柴犬」才返回真狗图）。
+_FILLER_WORDS = (
+    "来几张", "来一张", "给我", "帮我", "麻烦", "请", "想看看", "想看", "看看",
+    "找一下", "找找", "搜一下", "搜索一下", "搜索", "一些", "几张", "一张", "一下",
+)
+
+# 清洗后可能剩下的孤立单字（只在被空格隔开时删，不会碰词内的字）
+_SOLO_STOP = {"找", "贴", "搜", "看", "要", "给", "来", "弄", "发", "上",
+              "张", "的", "一", "些", "几", "吧", "呢", "啊"}
+
+
+def image_query(cfg: dict, text: str) -> str:
+    """把口语问句压成图片搜索关键词：去掉触发词和填充词，太短就退回原句。"""
+    words = cfg.get("image_search_keywords")
+    if not isinstance(words, list) or not words:
+        words = list(IMAGE_INTENT_WORDS)
+    query = text or ""
+    for word in sorted([w for w in words if isinstance(w, str) and w],
+                       key=len, reverse=True):
+        query = query.replace(word, " ")
+    for word in _FILLER_WORDS:
+        query = query.replace(word, " ")
+    query = re.sub(r"[\s，。！？、,.!?~～:：;；\"'“”‘’()（）]+", " ", query)
+    # 清掉被空格隔开的孤立动词/量词（「找 猫」→「猫」），不碰词内的字
+    query = " ".join(p for p in query.split() if p not in _SOLO_STOP)
+    query = query.strip(" 的")
+    query = re.sub(r"\s+", " ", query).strip()
+    # 单字也可能是有效查询（「猫」「狗」），清空才回退原句
+    return query[:60] if query else (text or "").strip()[:60]
 
 
 def bing_image_search(cfg: dict, query: str, limit: int) -> list:
@@ -795,7 +862,7 @@ def bing_image_search(cfg: dict, query: str, limit: int) -> list:
         return []
     if str(cfg.get("image_search") or "off").strip().lower() != "bing":
         return []
-    query = (query or "").strip()
+    query = image_query(cfg, query).strip()
     if not query:
         return []
     try:
@@ -821,7 +888,7 @@ def bing_image_search(cfg: dict, query: str, limit: int) -> list:
     for raw in raws:
         cand = html.unescape(raw).replace("\\/", "/").strip()
         link = valid_image_url(cand)
-        if not link or link in seen:
+        if not link or link in seen or any(bad in link for bad in BAD_IMAGE_HOSTS):
             continue
         seen.add(link)
         out.append({"url": link, "title": query[:40]})
@@ -830,10 +897,11 @@ def bing_image_search(cfg: dict, query: str, limit: int) -> list:
     return out
 
 
-def supplementary_images(cfg: dict, text: str, has_user_image: bool) -> list:
-    """文字提问补图：命中触发词才搜，返回 [短 ID]。
+def search_supplementary(cfg: dict, text: str, has_user_image: bool) -> list:
+    """文字提问补图的第一步：只搜不存，返回 [{"url","title"}]。
 
-    用户自己贴了图就不补——那种场景走官方以图搜图，两条路不叠加。
+    必须在调用模型**之前**跑——拿到张数才能告诉模型「末尾会附图」，
+    否则模型会老实回答「爱丽丝不能发图」，然后页面在下面硬贴两张，自相矛盾。
     """
     if has_user_image:
         return []
@@ -843,17 +911,41 @@ def supplementary_images(cfg: dict, text: str, has_user_image: bool) -> list:
         limit = 0
     if limit <= 0 or not wants_images(cfg, text):
         return []
+    return bing_image_search(cfg, text, limit)
+
+
+def attach_images(cfg: dict, items: list) -> list:
+    """补图第二步：把搜到的 URL 落成短 ID 并丢进缩图队列，返回 [短 ID]。"""
     idents = []
-    for item in bing_image_search(cfg, text, limit):
+    for item in items or []:
         try:
             ident = save_image_ref(item["url"])
-        except OSError:
+        except (OSError, KeyError):
             continue
         idents.append(ident)
         queue_thumb(ident, item["url"], cfg)
     if idents:
         print("[配图] 命中触发词，补搜 %d 张" % len(idents), flush=True)
     return idents
+
+
+def supplementary_images(cfg: dict, text: str, has_user_image: bool) -> list:
+    """一步到位的兼容包装：搜完立刻落库，返回 [短 ID]。"""
+    return attach_images(cfg, search_supplementary(cfg, text, has_user_image))
+
+
+def image_notice(count: int) -> str:
+    """追加到 system 末尾的一段事实说明：这一轮末尾真的会附图。
+
+    只描述「系统会插图」，不让人设去编造图片内容。取不到图时调用方不拼这段。
+    """
+    if count <= 0:
+        return ""
+    return (
+        f"\n\n【系统事实】本轮回答的末尾会自动附上 {count} 张与问题相关的真实图片，"
+        "由系统插入，不是模型生成的。你可以自然地说「图在下面」「给你找了 N 张图」，"
+        "但绝不要声称自己不能发图、没有图片或需要用户自己去搜。"
+    )
 
 
 def image_capable(cfg: dict) -> bool:
@@ -1246,7 +1338,7 @@ def extract_sources(blocks: list) -> list:
 
 
 def call_official(cfg: dict, messages: list, use_search: bool,
-                  want_images: bool = True) -> tuple[str | None, str | None, list]:
+                  want_images: bool = True, system_suffix: str = "") -> tuple[str | None, str | None, list]:
     """官方服务端工具：一次请求，搜索/抓取都在服务端完成，没有客户端工具循环。
 
     want_images=False（页面上的「图：关」）时不收回答里的 image_url。
@@ -1262,7 +1354,7 @@ def call_official(cfg: dict, messages: list, use_search: bool,
         "model": cfg["model"],
         "max_tokens": int(cfg["max_tokens"]),
         "thinking": {"type": "disabled"},
-        "system": cfg["system_prompt"],
+        "system": cfg["system_prompt"] + (system_suffix or ""),
         "messages": convo,
     }
     if use_search:
@@ -1284,7 +1376,8 @@ def call_official(cfg: dict, messages: list, use_search: bool,
 
 
 def call_deepseek(cfg: dict, messages: list, source: str = "",
-                  want_images: bool = True) -> tuple[str | None, str | None, list]:
+                  want_images: bool = True,
+                  system_suffix: str = "") -> tuple[str | None, str | None, list]:
     """调用 DeepSeek 的 Anthropic 兼容接口（/anthropic/v1/messages）。
 
     按来源分两条**互斥**链路：
@@ -1311,7 +1404,8 @@ def call_deepseek(cfg: dict, messages: list, source: str = "",
 
     if active_type == "deepseek":
         # 官方搜索由服务端控制步数，不受 web_search_max_uses 影响。
-        return call_official(cfg, messages, use_search, want_images=want_images)
+        return call_official(cfg, messages, use_search, want_images=want_images,
+                             system_suffix=system_suffix)
 
     use_search = use_search and max_uses > 0
     convo = sanitize_history(
@@ -1331,7 +1425,7 @@ def call_deepseek(cfg: dict, messages: list, source: str = "",
             # 必须显式关闭：V4 系列默认开启思考模式，不传该字段并不会关掉它，
             # 实测不传会额外返回 thinking 块，白白多花时间与 token。
             "thinking": {"type": "disabled"},
-            "system": cfg["system_prompt"],
+            "system": cfg["system_prompt"] + (system_suffix or ""),
             "messages": convo,
         }
         if tool is not None and used < max_uses:
@@ -1441,7 +1535,7 @@ def display_items(records: list) -> list:
     return items
 
 
-def render_messages(records: list, visible: int) -> tuple[str, int]:
+def render_messages(records: list, visible: int, cfg: dict | None = None) -> tuple[str, int]:
     items = display_items(records)
     try:
         limit = int(visible)
@@ -1460,13 +1554,16 @@ def render_messages(records: list, visible: int) -> tuple[str, int]:
         if item["image"]:
             ident = item["image"]
             bits.append(
-                f'<p><img src="/i/{ident}" width="220" alt="附图">'
-                f'<br><a href="/i/{ident}?full=1">原图</a></p>'
+                f'<p><img src="{image_url(cfg or {}, ident)}" width="220" alt="附图">'
+                f'<br><a href="{image_url(cfg or {}, ident, full=True)}">原图</a></p>'
             )
-        for ident in item.get("images") or []:
+        idents = item.get("images") or []
+        if idents:
+            bits.append('<p class="hint">附图：</p>')
+        for ident in idents:
             bits.append(
-                f'<p><img src="/i/{ident}" width="220" alt="搜索结果图">'
-                f'<br><a href="/i/{ident}?full=1">原图</a></p>'
+                f'<p><img src="{image_url(cfg or {}, ident)}" width="220" alt="搜索结果图">'
+                f'<br><a href="{image_url(cfg or {}, ident, full=True)}">原图</a></p>'
             )
         if item["sources"]:
             links = []
@@ -1547,7 +1644,7 @@ def render_image_bar(cfg: dict, choice: str = "") -> str:
 
 def render_chat_page(cfg: dict, records: list, name: str = "", notice: str = "",
                      source: str = "", image: str = "") -> str:
-    body, total = render_messages(records, int(cfg["visible_messages"]))
+    body, total = render_messages(records, int(cfg["visible_messages"]), cfg)
     return render(
         "chat.html",
         TITLE="与爱丽丝对话",
@@ -1711,13 +1808,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, '<p>没有这个页面。<a href="/">回到对话</a></p>')
                 return
 
-            # 访问口令闸门：未授权一律只看得到口令输入页
-            if not self._authorized(cfg):
-                self._send(200, render_auth_page())
-                return
-
+            # 图片单独放行：Opera 的转码服务器抓 <img> 时不带 Cookie，
+            # 靠 URL 里的 ?t= 签名认人；两者都没有才拒绝。
             if path.startswith("/i/"):
                 ident = path[3:]
+                token = query.get("t", [""])[0]
+                if not self._authorized(cfg) and not image_token_ok(cfg, ident, token):
+                    self._send(403, '<p>图片不可访问。<a href="/">回到对话</a></p>')
+                    return
                 full = query.get("full", ["0"])[0] == "1"
                 if not full:
                     cached = load_thumb(ident)
@@ -1736,6 +1834,11 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_image(data)
                 else:
                     self._redirect(url)          # 缩不了就直跳原图，总比一片空白好
+                return
+
+            # 访问口令闸门：其余页面未授权一律只看得到口令输入页
+            if not self._authorized(cfg):
+                self._send(200, render_auth_page())
                 return
 
             if path == "/key":
@@ -1884,15 +1987,19 @@ class Handler(BaseHTTPRequestHandler):
                 cookies = self._cookies_in()
                 source = cookies.get(COOKIE_SRC, "")
                 img_on = image_on(cfg, cookies.get(COOKIE_IMG, ""))
+                # 配图先搜后答：先拿到图，才能在 system 里如实告诉模型「末尾会附图」。
+                # 否则模型会回答「爱丽丝不能发图」，页面又在下面硬贴两张，自相矛盾。
+                found = (search_supplementary(cfg, message, bool(image_url))
+                         if img_on and not image_url else [])
                 started = time.time()
-                reply, err, added = call_deepseek(cfg, history, source=source,
-                                                  want_images=img_on)
+                reply, err, added = call_deepseek(
+                    cfg, history, source=source, want_images=img_on,
+                    system_suffix=image_notice(len(found)))
                 elapsed = time.time() - started
 
-                # 文字提问配图：官方图片搜索只认「用户消息带图」，这里补一次自建图片搜索。
-                # 失败/未命中/配图开关关掉时一律静默跳过，绝不影响文字回答。
-                if not err and not image_url and img_on:
-                    extra = supplementary_images(cfg, message, False)
+                # 回答成功才落图；失败就把搜到的结果丢掉，不留孤儿 .url
+                if not err and found:
+                    extra = attach_images(cfg, found)
                     if extra:
                         for rec in reversed(added):
                             if rec.get("role") == "assistant":
