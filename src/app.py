@@ -1452,7 +1452,7 @@ def _og_wave(cfg: dict, pages: list, deadline: float) -> list:
 
 def search_supplementary(cfg: dict, text: str, has_user_image: bool,
                          history: list | None = None,
-                         source: str = "") -> list:
+                         source: str = "", exclude: set | None = None) -> list:
     """文字提问补图的第一步：只搜不存，返回 [{"url","title"[,"data"]}]。
 
     必须在调用模型**之前**跑——拿到张数才能告诉模型「末尾会附图」，
@@ -1460,9 +1460,12 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
 
     history 用于延续性指令的实体回退（「重新找图」的搜索对象在上一轮）。
     source 是本轮选中的搜索来源：只有官方来源才能走「检索 → 来源页 → og:image」。
+    exclude 是**本会话已贴过**的图 URL（调用方从历史记录收集）：
+    不排除的话 og/Bing 缓存会把同一批图原样捞回，用户三次提问拿到同一张错图。
     """
     if has_user_image:
         return []
+    excl = {u for u in (exclude or ()) if u}
     try:
         limit = int(cfg.get("image_search_max") or 0)
     except (TypeError, ValueError):
@@ -1482,18 +1485,20 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
 
     qc_on = vision_ready(cfg) and bool(cfg.get("image_qc", True))
     if not qc_on:
-        # 不做质检：老行为，搜到 limit 张就贴 limit 张。
+        # 不做质检：老行为，搜到 limit 张就贴 limit 张（排除本会话已贴过的）。
         if mode == "bing" or not og_source_available(cfg, source):
-            return bing_image_search(cfg, query, limit, history) if fallback else []
+            out = bing_image_search(cfg, query, limit, history, excl) \
+                if fallback else []
+            return [it for it in out if it["url"] not in excl]
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         bing_fut = None
         if fallback:
             bing_fut = pool.submit(bing_image_search,
                                    dict(cfg, image_search_timeout=_og_budget(cfg)),
-                                   query, limit, history)
+                                   query, limit, history, excl)
         started = time.time()
         try:
-            found = og_image_search(cfg, query, limit)
+            found = og_image_search(cfg, query, limit, excl)
         except Exception as exc:                # noqa: BLE001 配图绝不能拖垮回答
             print("[配图] 官方链路异常：%s: %s" % (type(exc).__name__, str(exc)[:80]),
                   flush=True)
@@ -1504,6 +1509,7 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
             except Exception:                   # noqa: BLE001 Bing 失败就当没有
                 found = []
         pool.shutdown(wait=False)
+        found = [it for it in found if it["url"] not in excl]
         if not found:
             print("[配图] 官方来源页与 Bing 都没有可用图（%.1fs），查询：%s"
                   % (time.time() - started, query[:30]), flush=True)
@@ -1553,7 +1559,7 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
                 merged.append(it)
         return merged[:pool_size]
 
-    tried: set = set()
+    tried: set = set(excl)                      # 本会话已贴过的 + 本轮试过的
     for attempt in range(1, qc_rounds + 1):
         batch = [it for it in _search_once(tried) if it["url"] not in tried]
         if not batch:
@@ -1772,25 +1778,33 @@ def vision_describe_image(cfg: dict, data: bytes) -> str:
     return _vision_post(cfg, _VISION_DESC_PROMPT, data, 300)
 
 
-_VISION_QC_PROMPT = ("判断这张图片是否符合描述：「%s」。\n"
-                     "宽松判定：只要主体或主题相关就算符合，拿不准也算符合。\n"
+_VISION_QC_PROMPT = ("判断这张图片的**画面主体**是否符合描述：「%s」。\n"
+                     "画面主体必须是描述所指的人物/物体/场景本身"
+                     "（立绘、插画、绘画、照片、游戏截图等）。\n"
+                     "资料表格、技能/数值表、攻略图、装备数据图、纯文字图、"
+                     "聊天记录截图、以表格图标为主的拼贴图，一律 NO。\n"
                      "只回答 YES 或 NO，不要任何其他文字。")
 
 
-def vision_check_image(cfg: dict, data: bytes, query: str) -> bool:
+def vision_check_image(cfg: dict, data: bytes, query: str) -> bool | None:
     """配图质检：这张候选图是否符合用户的描述。
 
-    调用失败或回答为空一律放行（True）——识图服务抖动/限流不能把好图拦掉，
-    最多退化回「不质检」的老行为；只有模型明确回答 NO 才算不合格。
+    返回 True=合格（明确 YES）/ False=不合格（明确 NO）/
+    None=未能判定（调用失败、429 限流、超时、空回答）。
+    未能判定按不合格处理（宁缺毋滥——识图挂掉时宁可无图，不贴没看过的图），
+    且调用方不得把 None 写进缓存（「没验证」不等于「合格」）。
     """
     try:
         text = _vision_post(cfg, _VISION_QC_PROMPT % query, data, 48)
     except Exception as exc:                    # noqa: BLE001
-        print("[识图] 质检调用失败，本张放行：%s" % str(exc)[:70], flush=True)
+        print("[识图] 质检调用失败，本张丢弃：%s" % str(exc)[:70], flush=True)
+        return None
+    t = text.strip().upper()
+    if t.startswith("YES"):
         return True
-    if not text.strip():
-        return True                             # 空回答 ≠ 不合格
-    return not text.strip().upper().startswith("NO")
+    if not t:
+        return None                             # 空回答 ≠ 合格 ≠ 不合格，按未判定
+    return False
 
 
 # 质检结果缓存：同一 URL 半小时内不重复问识图模型（免费档限流严，问一次很贵）
@@ -1821,9 +1835,11 @@ def _vision_qc_filter(cfg: dict, items: list, query: str, deadline: float,
 
     免费档限流严（实测单次 4~10 秒、常 429），所以：
     - 不并发问全部候选，而是按候选顺序逐个判定（前面的本来就更相关），
-      凑够 want 张立刻收工；同一 URL 的判定结果缓存半小时。
+      凑够 want 张立刻收工；同一 URL 的判定结果缓存半小时（只缓存明确的
+      YES/NO，未判定不缓存）。
     - 整段受 deadline 约束：预算烧完就交已有合格图（0 张就返回空）。
-    - 单张判定失败按放行算——识图服务抖动不能把好图全拦掉。
+    - **宁可没图，不贴错图**：单张判定失败/超时/空回答一律丢弃该张，
+      不放行——2026-11-29 实测放行策略把九游攻略数据表当「爱丽丝」贴了出去。
     """
     if not items:
         return []
@@ -1847,15 +1863,16 @@ def _vision_qc_filter(cfg: dict, items: list, query: str, deadline: float,
                 if not data:
                     continue
                 # 单张判定等待有上限：识图服务 429 重试链最坏 30 秒，
-                # 不能让它拖死 /send；超时按放行算（与调用异常同策略）
+                # 不能让它拖死 /send；超时按未判定算（丢弃，不缓存）
                 fut = pool.submit(vision_check_image, cfg, data, query)
                 try:
                     good = fut.result(timeout=max(1.0, min(8.0,
                                                       deadline - time.time())))
-                except Exception:               # noqa: BLE001 超时/异常放行
-                    good = True
-                _vision_qc_remember(it["url"], bool(good))
-            if good:
+                except Exception:               # noqa: BLE001 超时/异常 = 未判定
+                    good = None
+                if good is not None:
+                    _vision_qc_remember(it["url"], bool(good))
+            if good is True:
                 ok.append(it)
         print("[配图] 质检：%d 张候选，%d 张合格「%s」（%.1fs）"
               % (len(items), len(ok), query[:20], time.time() - started),
@@ -2947,8 +2964,18 @@ class Handler(BaseHTTPRequestHandler):
                 # 配图先搜后答：先拿到图，才能在 system 里如实告诉模型「末尾会附图」。
                 # 否则模型会回答「爱丽丝不能发图」，页面又在下面硬贴两张，自相矛盾。
                 # 否定指令（「别贴图」）已经在 wants_images 里被否决，这里不用再判一次。
+                # 本会话贴过的图全部排除：og/Bing 缓存会把同一批 URL 原样捞回，
+                # 不排除的话用户换三次措辞也拿到同一张错图（2026-11-29 实测）。
+                past_urls = set()
+                for rec in read_records(path_obj):
+                    for ident in (rec.get("images") or []):
+                        u = load_image_url(str(ident))
+                        if u:
+                            past_urls.add(u)
+                if image_url:
+                    past_urls.add(image_url)
                 found = (search_supplementary(cfg, message, bool(image_url), history,
-                                              source=source)
+                                              source=source, exclude=past_urls)
                          if img_on and not image_url else [])
                 started = time.time()
                 reply, err, added = call_deepseek(

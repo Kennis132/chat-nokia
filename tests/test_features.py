@@ -818,18 +818,18 @@ class FeatureTests(unittest.TestCase):
         self.assertFalse(app.vision_ready(cfg2))
 
     def test_vision_check_image_parsing(self):
-        """质检只认 YES/NO 开头；空回答与调用失败一律放行。"""
+        """质检只认明确 YES；NO/其他回答不合格；空回答与调用失败 = 未判定（丢弃）。"""
         cfg = self._vision_cfg()
         cases = [("YES", True), ("yes", True), ("NO", False), ("no", False),
-                 ("", True), ("拿不准", True)]
+                 ("", None), ("拿不准", False)]
         for answer, expect in cases:
             with mock.patch.object(app, "_vision_post", return_value=answer):
                 self.assertEqual(app.vision_check_image(cfg, b"x", "柴犬"),
                                  expect, "回答 %r" % answer)
             with mock.patch.object(app, "_vision_post",
                                    side_effect=RuntimeError("boom")):
-                self.assertTrue(app.vision_check_image(cfg, b"x", "柴犬"),
-                                "调用失败必须放行")
+                self.assertIsNone(app.vision_check_image(cfg, b"x", "柴犬"),
+                                  "调用失败必须未判定（宁缺毋滥，不放行）")
 
     def test_vision_qc_filter_early_exit_and_cache(self):
         """凑够合格张数立即停；同一 URL 的判定结果走缓存不再问第二次。"""
@@ -854,6 +854,43 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(len(ok2), 2)
         self.assertEqual(len(calls), 0, "命中缓存时不应再调识图模型")
         app._VISION_QC_CACHE.clear()
+
+    def test_vision_qc_filter_failure_dropped_not_cached(self):
+        """识图失败/空回答的候选必须丢弃，且不写缓存（下次还要重新问）。"""
+        cfg = self._vision_cfg()
+        items = [{"url": "https://a.com/x.jpg", "title": "t", "data": b"img"}]
+        app._VISION_QC_CACHE.clear()
+        with mock.patch.object(app, "vision_check_image",
+                               side_effect=RuntimeError("429")):
+            ok = app._vision_qc_filter(cfg, items, "柴犬", time.time() + 30, want=2)
+        self.assertEqual(ok, [], "未判定 ≠ 合格，必须丢弃")
+        self.assertEqual(app._VISION_QC_CACHE.get("https://a.com/x.jpg"), None,
+                         "失败结果绝不能缓存成合格")
+        # 恢复后同一 URL 能重新被判定（而不是命中 30 分钟的假「合格」缓存）
+        with mock.patch.object(app, "vision_check_image", return_value=True):
+            ok2 = app._vision_qc_filter(cfg, items, "柴犬", time.time() + 30, want=2)
+        self.assertEqual(len(ok2), 1)
+        app._VISION_QC_CACHE.clear()
+
+    def test_search_supplementary_exclude_session_images(self):
+        """本会话已贴过的 URL 必须被排除：换措辞重问不该捞回同一张图。"""
+        cfg = self._vision_cfg()
+        cfg["image_search"] = "bing"
+        old_url = "https://old.com/same.jpg"
+        new_url = "https://new.com/fresh.jpg"
+        app._VISION_QC_CACHE.clear(); app._OG_CACHE.clear()
+        with mock.patch.object(app, "bing_image_search",
+                               return_value=[{"url": old_url, "title": "t"},
+                                             {"url": new_url, "title": "t",
+                                              "data": b"img"}]), \
+             mock.patch.object(app, "_download_image", return_value=None), \
+             mock.patch.object(app, "wants_images", return_value=True), \
+             mock.patch.object(app, "image_query", return_value="天童爱丽丝"), \
+             mock.patch.object(app, "vision_check_image", return_value=True):
+            out = app.search_supplementary(cfg, "天童爱丽丝的图片", False, [],
+                                           exclude={old_url})
+        self.assertEqual([it["url"] for it in out], [new_url],
+                         "已贴过的 URL 必须被排除，不能原样捞回")
 
     def test_search_supplementary_qc_retries_next_round(self):
         """第一轮候选全不合格 → 触发重搜（排除已试 URL）→ 第二轮合格才贴。"""
