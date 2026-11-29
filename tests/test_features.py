@@ -947,6 +947,39 @@ class FeatureTests(unittest.TestCase):
         spec.loader.exec_module(bp)
         self.assertIs(bp.CONFIG_EXAMPLE.get("vision_bridge"), False)
 
+    def test_vision_bridge_cookie_overrides_config(self):
+        """?vis= 切换的 Cookie 优先于配置；没配识图模型时永远不走桥。"""
+        cfg = base_cfg()
+        cfg.update({"vision_api_url": "https://v.example/api",
+                    "vision_model": "glm-4.6v-flash",
+                    "vision_api_key": "vk-test"})
+        # Cookie 明确选择优先
+        self.assertTrue(app.vision_bridge_on(cfg, "bridge"))
+        self.assertFalse(app.vision_bridge_on(cfg, "native"))
+        # 没写 Cookie → 跟随配置
+        self.assertFalse(app.vision_bridge_on(cfg, ""))
+        cfg["vision_bridge"] = True
+        self.assertTrue(app.vision_bridge_on(cfg, ""))
+        # 识图模型没配齐 → 无论如何都是 False
+        cfg2 = base_cfg()
+        self.assertFalse(app.vision_bridge_on(cfg2, "bridge"))
+
+    def test_render_vision_bar(self):
+        """识图切换条：没配识图不渲染；配了渲染当前态加粗、另一态是链接。"""
+        self.assertEqual(app.render_vision_bar(base_cfg(), ""), "")
+        cfg = base_cfg()
+        cfg.update({"vision_api_url": "https://v.example/api",
+                    "vision_model": "glm-4.6v-flash",
+                    "vision_api_key": "vk-test"})
+        bar_native = app.render_vision_bar(cfg, "")   # 默认配置 → 原生加粗
+        self.assertIn("识图：", bar_native)
+        self.assertIn("<b>原生</b>", bar_native)
+        self.assertIn('/?vis=bridge', bar_native)
+        self.assertNotIn("<b>模型桥</b>", bar_native)
+        bar_bridge = app.render_vision_bar(cfg, "bridge")
+        self.assertIn("<b>模型桥</b>", bar_bridge)
+        self.assertIn('/?vis=native', bar_bridge)
+
 
 if __name__ == "__main__":
     unittest.main()

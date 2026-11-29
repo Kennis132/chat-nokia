@@ -106,7 +106,7 @@ NokiaWeb 服务已启动
 | `vision_api_key` | `""` | 识图模型 Key；留空 = 不启用识图（发布包里必须为空，首次部署手填） |
 | `vision_timeout` | `15` | 单次识图调用超时（秒） |
 | `vision_max_image_px` | `448` | 送去识图前先缩到这个宽度 |
-| `vision_bridge` | `false` | 贴图识图桥开关：true = 贴图先由识图模型转文字描述再进上下文；false（默认）= 贴图直接给主模型原生识图 |
+| `vision_bridge` | `false` | 贴图识图桥默认值：true = 默认走桥；false（默认）= 默认原生。页面「识图」切换条（Cookie）优先于此值 |
 | `image_qc` | `true` | 配图质检开关（需要识图 Key） |
 | `image_qc_pool` | `3` | 质检模式候选池 = 最多张数 × 此倍数 |
 | `image_qc_rounds` | `2` | 最多搜几轮：一轮全不合格才触发重搜 |
@@ -125,6 +125,7 @@ Opera Mini 4.4 没有文件上传，所以「贴图」是**图片链接**，不�
 - 对话页的「图片链接」填 `http/https` 地址；只贴图不写字时，自动用「描述这张图片。」作为提问。
 - **默认：主模型原生识图**——贴图直接构造 Anthropic `image` 块，由 `deepseek-flash`
   自己的多模态能力看图，不额外调用识图模型。
+- **识图方式可在页面切换**：对话页底部有「识图：原生 模型桥」切换条（Cookie 记忆，未切换时跟随配置）；「原生」= DeepSeek 原生多模态，「模型桥」= 走下面的识图桥。
 - **识图桥（可选，`vision_bridge: true` 开启）**：服务端先把图（缩到 `vision_max_image_px`）
   交给识图模型（`vision_model`，默认智谱 `glm-4.6v-flash`，免费，改
   `vision_api_url`/`vision_model`/`vision_api_key` 三个字段即可换成别家 OpenAI 兼容视觉模型）

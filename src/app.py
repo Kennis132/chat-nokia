@@ -75,6 +75,7 @@ OFFICIAL_TOOL_BLOCKS = {"server_tool_use", "web_search_tool_result", "web_fetch_
 COOKIE_AUTH = "nwauth"   # 存口令校验通过的通行标记
 COOKIE_SRC = "nwsrc"     # 存当前选用的搜索来源（网页上的 ?src= 切换写这里）
 COOKIE_IMG = "nwimg"     # 存配图总开关（网页上的 ?img= 切换写这里；空 = 跟随配置）
+COOKIE_VIS = "nwvis"     # 存识图方式（网页上的 ?vis= 切换写这里；空 = 跟随配置 vision_bridge）
 COOKIE_SID = "nwsid"     # 存当前会话的 hash（= jsonl 文件名）
 COOKIE_MAX_AGE = 60 * 60 * 24 * 365
 
@@ -1654,6 +1655,22 @@ def image_on(cfg: dict, choice: str = "") -> bool:
     return image_capable(cfg) and (choice or "").strip().lower() != "off"
 
 
+def vision_bridge_on(cfg: dict, choice: str = "") -> bool:
+    """贴图是否走识图桥（识图模型把图转成文字描述）。
+
+    页面 Cookie（?vis= 切换）优先：明确写了 bridge/native 就听用户的；
+    没写时跟随配置 vision_bridge。识图模型没配齐时无论如何都不走桥。
+    """
+    if not vision_ready(cfg):
+        return False
+    c = (choice or "").strip().lower()
+    if c == "bridge":
+        return True
+    if c == "native":
+        return False
+    return bool(cfg.get("vision_bridge"))
+
+
 def vision_ready(cfg: dict) -> bool:
     """识图模型配齐了没有（api_key + 模型名 + 地址）。key 留空 = 整体不启用。"""
     return bool((cfg.get("vision_api_key") or "").strip()
@@ -2531,8 +2548,27 @@ def render_image_bar(cfg: dict, choice: str = "") -> str:
     return f'<p class="bar">图：{" ".join(parts)}</p>'
 
 
+def render_vision_bar(cfg: dict, choice: str = "") -> str:
+    """识图方式切换条：「识图：原生 模型桥」，当前项加粗。
+
+    识图模型没配齐时整条不渲染（没有桥可切，不给假按钮）。
+    原生 = 贴图以 image 块直接给主模型（DeepSeek 原生多模态）；
+    模型桥 = 贴图先由识图模型转文字描述再进上下文。
+    """
+    if not vision_ready(cfg):
+        return ""
+    current = "bridge" if vision_bridge_on(cfg, choice) else "native"
+    parts = []
+    for value, label in (("native", "原生"), ("bridge", "模型桥")):
+        if value == current:
+            parts.append(f"<b>{label}</b>")
+        else:
+            parts.append(f'<a href="/?vis={value}">{label}</a>')
+    return f'<p class="bar">识图：{" ".join(parts)}</p>'
+
+
 def render_chat_page(cfg: dict, records: list, name: str = "", notice: str = "",
-                     source: str = "", image: str = "") -> str:
+                     source: str = "", image: str = "", vision: str = "") -> str:
     body, total = render_messages(records, int(cfg["visible_messages"]), cfg)
     return render(
         "chat.html",
@@ -2542,6 +2578,7 @@ def render_chat_page(cfg: dict, records: list, name: str = "", notice: str = "",
         LINK_KEY="/key?reset=1",
         SOURCE_BAR=render_source_bar(cfg, source),
         IMAGE_BAR=render_image_bar(cfg, image),
+        VISION_BAR=render_vision_bar(cfg, vision),
         COUNT=str(total),
         MESSAGES=body,
         MAX_INPUT=str(MAX_INPUT),
@@ -2781,18 +2818,27 @@ class Handler(BaseHTTPRequestHandler):
                 self._redirect("/")
                 return
 
+            vis = query.get("vis", [""])[0]
+            if vis:
+                # 识图方式切换：写 Cookie 后 PRG 回首页。只认 native/bridge。
+                if vis in ("native", "bridge"):
+                    self._queue_cookie(COOKIE_VIS, vis)
+                self._redirect("/")
+                return
+
             path_obj = self._current_path()
             records = read_records(path_obj) if path_obj else []
             name = (meta_of(path_obj).get("name") if path_obj else "") or ""
             cookies = self._cookies_in()
             source = cookies.get(COOKIE_SRC, "")
             image = cookies.get(COOKIE_IMG, "")
+            vision = cookies.get(COOKIE_VIS, "")
             err = query.get("err", [""])[0]
             notice = ('<p class="m n">图片链接无效，请用 http/https 地址。</p>'
                       if err == "image" else "")
             self._send(200, render_chat_page(cfg, records, name=name,
                                              notice=notice, source=source,
-                                             image=image))
+                                             image=image, vision=vision))
         except Exception as exc:               # noqa: BLE001
             self._friendly_error(exc)
 
@@ -2865,13 +2911,14 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         self._redirect("/?err=image")
                         return
-                # 识图桥（vision_bridge 开时）：贴图先让识图模型转成文字描述，
-                # 描述替代 image 块进上下文（页面照常显示原图，历史回放省 token）。
-                # 默认关桥 = 贴图以 image 块直接给主模型（DeepSeek 原生多模态）；
-                # 桥开着但没配识图或描述失败 → 同样退回原 image 块。
+                # 识图桥：贴图先让识图模型转成文字描述，描述替代 image 块进
+                # 上下文（页面照常显示原图，历史回放省 token）。走不走桥由
+                # vision_bridge_on 决定——页面 ?vis= 切换的 Cookie 优先，
+                # 没写时跟随配置 vision_bridge；桥开着但没配识图或描述失败
+                # → 退回原 image 块（DeepSeek 原生多模态）。
                 image_desc = ""
-                if image_url and ident and cfg.get("vision_bridge") \
-                        and vision_ready(cfg):
+                if image_url and ident and vision_bridge_on(
+                        cfg, self._cookies_in().get(COOKIE_VIS, "")):
                     raw = _download_image(image_url, cfg,
                                           float(cfg.get("vision_timeout") or 15),
                                           referer_of(image_url))
@@ -3019,7 +3066,8 @@ def main() -> int:
     print("  配图： %s" % img_desc)
     if vision_ready(cfg):
         qc = "质检开（不合格重搜）" if cfg.get("image_qc", True) else "质检关"
-        bridge = "贴图走桥" if cfg.get("vision_bridge") else "贴图走主模型多模态"
+        bridge = ("贴图默认走桥（页面可切）" if cfg.get("vision_bridge")
+                  else "贴图默认走主模型多模态（页面可切桥）")
         print("  识图： %s / %s / %s" % (cfg.get("vision_model"), bridge, qc))
     else:
         print("  识图： 未配置（贴图走主模型多模态，配图不质检）")
