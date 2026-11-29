@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import copy
 import hashlib
 import hmac
@@ -37,7 +38,7 @@ from email.utils import formatdate
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 import imgproc            # 同目录：可选依赖 Pillow 的缩图模块，功能机必须缩图才能显示
 
@@ -61,6 +62,8 @@ IMAGE_DIR = DATA_DIR / "images"          # <id>.url = 原图地址；<id>.jpg = 
 IMAGE_ID_RE = re.compile(r"[a-f0-9]{16}")
 MAX_IMAGE_BYTES = 6 * 1024 * 1024        # 下载原图的体积上限，防超大文件拖死进程
 MAX_BING_BYTES = 2 * 1024 * 1024         # Bing 图片搜索页的读取上限（实测约 240KB）
+MAX_PAGE_BYTES = 512 * 1024              # 抓来源页 HTML 的读取上限：og:image 在 <head> 里
+                                         # （实测 331KB 的页面已足够拿到 banner.jpg）
 IMAGE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
@@ -97,10 +100,24 @@ DEFAULT_CONFIG = {
     "image_fetch_timeout": 5,      # 下载原图的超时（秒）；失败就退回直接跳原图
     # 文字提问配图（官方图片搜索只认「用户消息带图」，纯文字驱动不了，所以另走一条路）：
     # 问句命中 image_search_keywords 里的词才补搜一次，图挂在同一条回答记录上。
-    # image_search: bing = 抓 Bing 图片；off = 关闭。解析失败一律静默降级为无图。
-    "image_search": "bing",
+    # image_search：
+    #   official = 官方服务端搜索先跑一次 → 拿来源页 URL → 抓页面的 og:image（默认，质量最好）
+    #   bing     = 抓 Bing 图片搜索结果（老方案，中文 ACG 长尾基本不可用）
+    #   off      = 关闭
+    # 解析失败一律静默降级为无图，绝不影响文字回答。
+    "image_search": "official",
     "image_search_max": 2,         # 单条回答最多补几张
     "image_search_timeout": 6,     # 抓 Bing 图片结果的超时（秒）
+    # og:image 链路参数：官方检索能一次给出 5~15 个结果页，逐页抓 og:image 再验尺寸。
+    "image_og_pages": 6,           # 最多抓几个来源页（按相关度排序取前 N）
+    "image_og_timeout": 8,         # 整段预算（官方检索 + 抓页 + 下图）硬上限，秒
+    "image_og_search_timeout": 8,  # 官方检索这一次请求本身的超时（秒）
+    "image_og_min_width": 300,     # og:image 最小宽度；小于它的多是站点图标
+    "image_og_min_height": 160,    # og:image 最小高度
+    # 来源页上没有 og:image 时，是否退而取正文里最大的那张 <img>。
+    # 关掉 = 只要作者指定的封面（更准，但中文站大多没有，命中率会接近 0）。
+    "image_og_page_images": True,
+    "image_og_bing_fallback": True,  # 官方链路一张都没拿到时，是否退回 Bing
     "image_search_keywords": [
     "图片", "照片", "壁纸", "头像", "插画", "海报", "表情包",
     "搜图", "找图", "贴图", "来几张", "配图", "图集", "动图", "摄影",
@@ -658,6 +675,14 @@ def _mark_thumb_failed(ident: str) -> None:
                 _THUMB_FAILED.pop(key, None)
 
 
+def thumb_width(cfg: dict) -> int:
+    """缩略图目标宽度（页面 <img width="220">，留 20px 给边距）。"""
+    try:
+        return int(cfg.get("image_thumb_px") or 220)
+    except (TypeError, ValueError):
+        return 220
+
+
 def _build_thumb(url: str, cfg: dict) -> bytes | None:
     if not imgproc.HAVE_PIL:
         return None
@@ -665,10 +690,7 @@ def _build_thumb(url: str, cfg: dict) -> bytes | None:
         timeout = float(cfg.get("image_fetch_timeout") or 5)
     except (TypeError, ValueError):
         timeout = 5.0
-    try:
-        width = int(cfg.get("image_thumb_px") or 220)
-    except (TypeError, ValueError):
-        width = 220
+    width = thumb_width(cfg)
     # 先带同源 Referer（豆瓣这类图床裸请求返 418）；仍失败再裸试一次，个别站点反着来
     raw = _download_image(url, cfg, timeout, referer_of(url))
     if raw is None:
@@ -957,7 +979,9 @@ def bing_image_search(cfg: dict, query: str, limit: int,
     """
     if limit <= 0:
         return []
-    if str(cfg.get("image_search") or "off").strip().lower() != "bing":
+    # 既是主链路（image_search=bing）也是官方链路失败后的退路，
+    # 所以 "official" 也必须放行；只有 "off" 才真不搜。
+    if str(cfg.get("image_search") or "off").strip().lower() not in ("bing", "official"):
         return []
     query = image_query(cfg, query, history).strip()
     if not query:
@@ -1004,14 +1028,399 @@ def bing_image_search(cfg: dict, query: str, limit: int,
     return out
 
 
+# ---------------------------------------------------------------- 官方检索 → 来源页 og:image
+
+OG_SEARCH_SYSTEM = "你只负责网页检索，不要展开回答，用一句话确认检索完成。"
+
+# og:image 的写法很杂：property/name 都有，属性顺序不固定，还有 image_src 的老写法。
+# 逐条正则比引 HTMLParser 省事，抓错了最坏结果也只是抽不到图（有尺寸校验兜底）。
+_OG_META_PATTERNS = (
+    r'<meta[^>]+(?:property|name)\s*=\s*["\']og:image(?::url|:secure_url)?["\'][^>]*?'
+    r'content\s*=\s*["\']([^"\']+)["\']',
+    r'<meta[^>]+content\s*=\s*["\']([^"\']+)["\'][^>]*?'
+    r'(?:property|name)\s*=\s*["\']og:image(?::url|:secure_url)?["\']',
+    r'<meta[^>]+(?:property|name)\s*=\s*["\']twitter:image(?::src)?["\'][^>]*?'
+    r'content\s*=\s*["\']([^"\']+)["\']',
+    r'<meta[^>]+content\s*=\s*["\']([^"\']+)["\'][^>]*?'
+    r'(?:property|name)\s*=\s*["\']twitter:image(?::src)?["\']',
+    r'<link[^>]+rel\s*=\s*["\']image_src["\'][^>]*?href\s*=\s*["\']([^"\']+)["\']',
+)
+
+# 站点图标 / 占位图 / 二维码：都是合法图片，但和查询内容无关。
+# 实测 bilibili 个人空间页的 og:image 是 //www.bilibili.com/favicon.ico；
+# 科普中国的正文图里混着 code_wx.jpg（公众号二维码），还排在正文图前面。
+_OG_JUNK_PARTS = ("favicon", "sprite", "placeholder", "spacer", "blank.",
+                  "/logo", "logo.", "avatar", "default-", "loading.", "1x1",
+                  "barcode", "erweima", "gongzhonghao", "code_wx", "wx_code")
+
+# 二维码名字五花八门（qr-wechat.jpg / qrcode.png / ewm_01.jpg / gzh.png），
+# 用分隔符界定 "qr" 这个词，避免把 square/faq 之类误杀。
+_OG_QR_RE = re.compile(
+    r"(?:^|[/_.\-])qr(?:[/_.\-]|$)|qrcode|erweima|gongzhonghao|code_wx|wx_code|"
+    r"(?:^|[/_.\-])ewm(?:[/_.\-]|$)", re.I)
+
+
+def og_source_available(cfg: dict, source: str = "") -> bool:
+    """能不能用官方服务端搜索跑配图这一步。
+
+    只有官方来源有 deepseek_web_search；tavily/exa 走的是客户端工具循环，
+    没有「一次检索拿一堆结果页」的能力，直接让上层退回 Bing。
+    """
+    active = resolve_source(cfg, source)
+    sp = (cfg.get("search_providers") or {}).get(active) or {}
+    return provider_type(sp, active) == "deepseek"
+
+
+def _og_budget(cfg: dict) -> float:
+    try:
+        return max(2.0, float(cfg.get("image_og_timeout") or 8))
+    except (TypeError, ValueError):
+        return 8.0
+
+
+def _og_junk(url: str) -> bool:
+    low = (url or "").lower().split("?")[0]
+    if low.endswith((".ico", ".svg", ".gif")):
+        return True
+    if _OG_QR_RE.search(low):
+        return True
+    return any(part in low for part in _OG_JUNK_PARTS)
+
+
+def _og_has_results(blocks: list | None) -> bool:
+    """这批块里到底有没有搜索结果（有才算这次检索真的跑了）。"""
+    for block in blocks or []:
+        if isinstance(block, dict) and block.get("type") == "web_search_tool_result":
+            if isinstance(block.get("content"), list) and block["content"]:
+                return True
+    return False
+
+
+def official_search_pages(cfg: dict, query: str, pages: int = 6,
+                          timeout: float = 8.0) -> list:
+    """官方服务端搜索**只跑检索**，返回按相关度排序的来源页列表。
+
+    实测（2026-11-29）：一次请求就能拿回 5 + 15 条 web_search_result，
+    每条带 url/title/snippet —— 比 citations 全得多（后者只覆盖模型真正引用到的页）。
+    这里只要 URL，模型说了什么一概不看。
+    """
+    if not query:
+        return []
+    payload = {
+        "model": cfg["model"],
+        "max_tokens": 300,           # 只为拿到工具结果，不要长回答
+        "thinking": {"type": "disabled"},
+        "system": OG_SEARCH_SYSTEM,
+        "messages": [{"role": "user",
+                      "content": [{"type": "text", "text": "请搜索：" + query}]}],
+        "tools": official_tool_definitions(),
+    }
+    blocks, err = post_messages(dict(cfg, timeout=timeout), payload)
+    # 偶发：这一次模型没调搜索工具（同一条查询两次返回的结果差别很大）。
+    # 补一次，但把超时压到 4 秒，别把后面的抓页时间挤没了。
+    if err or not _og_has_results(blocks):
+        blocks, err = post_messages(dict(cfg, timeout=min(4.0, timeout)), payload)
+    if err or not blocks:
+        return []
+
+    items, seen = [], set()
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "web_search_tool_result":
+            continue
+        content = block.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            url = safe_link_url(item.get("url") or "")
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            items.append({
+                "url": url,
+                "title": (item.get("title") or "").strip()[:120],
+                "snippet": (item.get("snippet") or "").strip()[:200],
+            })
+    if not items:
+        return []
+
+    # 相关度：标题/摘要命中查询词越多越靠前。官方的顺序本身就不错，
+    # 这里只做轻量加权，同分保持原有先后（sort 是稳定的）。
+    tokens = [t for t in re.split(r"\s+", query) if len(t) >= 2]
+
+    def weight(item: dict) -> int:
+        hay = (item["title"] + " " + item["snippet"]).lower()
+        return -sum(3 for t in tokens if t.lower() in hay)
+
+    usable = [it for it in items if not _og_skipped(it["url"])]
+    items = usable or items          # 全被跳过时宁可按原样试，也别一张都不试
+    items.sort(key=weight)
+    return items[:max(1, pages)]
+
+
+def _page_fetch(url: str, cfg: dict, timeout: float) -> str:
+    """抓来源页 HTML（只要 <head> 里的 meta，读满 MAX_PAGE_BYTES 就停）。"""
+    headers = {
+        "User-Agent": IMAGE_UA,
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.7,en;q=0.6",
+    }
+    referer = referer_of(url)
+    if referer and referer.rstrip("/") != "%s://%s" % (urlparse(url).scheme, urlparse(url).netloc):
+        headers["Referer"] = referer
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with build_opener(cfg.get("proxy") or "").open(req, timeout=timeout) as resp:
+            return resp.read(MAX_PAGE_BYTES).decode("utf-8", "replace")
+    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError, ValueError):
+        return ""
+
+
+def _og_meta_image(page: str) -> str:
+    """从页面里抽出 og:image（含 twitter:image / image_src 两种等价写法）。"""
+    if not page:
+        return ""
+    for pattern in _OG_META_PATTERNS:
+        m = re.search(pattern, page, re.I)
+        if m:
+            return html.unescape(m.group(1)).strip()
+    return ""
+
+
+def _probe_image(cfg: dict, url: str, timeout: float) -> bytes | None:
+    """下载候选图并确认它够大，通过则返回字节（顺便省掉缩图队列的第二次下载）。
+
+    为什么必须验尺寸：og:image 允许是 32×32 的站点图标，页面上就是一张糊点，
+    比不配图更糟。没装 Pillow 时退回体积粗判。
+    """
+    raw = _download_image(url, cfg, timeout, referer_of(url))
+    if raw is None:
+        raw = _download_image(url, cfg, timeout, "")
+    if not raw or len(raw) > MAX_IMAGE_BYTES:
+        return None
+    try:
+        min_w = int(cfg.get("image_og_min_width") or 300)
+        min_h = int(cfg.get("image_og_min_height") or 160)
+    except (TypeError, ValueError):
+        min_w, min_h = 300, 160
+    size = imgproc.size_of(raw)
+    if size:
+        if size[0] < min_w or size[1] < min_h:
+            return None
+    elif len(raw) < 12000:            # 没有 Pillow：12KB 以下的图基本就是图标
+        return None
+    return raw
+
+
+# 实测（2026-11-29）：官方检索给出的中文站点里，大量页面 403（知乎、百度百科、NGA）
+# 或整页靠 JS 渲染，抓回来也只有几 KB 空壳。这些域名直接不占抓取名额。
+_OG_SKIP_HOSTS = (
+    "zhihu.com", "baike.baidu.com", "tieba.baidu.com", "jd.com", "taobao.com",
+    "tmall.com", "weibo.cn", "weibo.com", "douban.com", "xiaohongshu.com",
+    "csdn.net", "smzdm.com", "bilibili.com/space", "so.com", "sogou.com",
+)
+
+_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.I)
+_IMG_SRC_RE = re.compile(
+    r'(?:data-src|data-original|data-lazy-src|data-actualsrc|src)\s*=\s*["\']([^"\']+)["\']',
+    re.I)
+_IMG_W_RE = re.compile(r'\bwidth\s*=\s*["\']?(\d+)', re.I)
+_OG_IMG_TRIES = 3          # 每页最多验几张正文图（要比较面积，所以不能只试一张）
+_OG_ICON_PX = 200          # 声明宽度小于它的 <img> 是图标/分隔线（页面本身才 240px 宽）
+
+# 分类/标签/搜索/归档页：页面上不会有「那一个具体的东西」，og:image 往往是站点横幅。
+# 实测 moehui 的 /category/freepack/officialpicture 给出的 og:image 是**另一款游戏**的宣传图。
+_OG_LIST_PAGE_PARTS = ("/category/", "/tag/", "/tags/", "/page/", "/search",
+                       "/archive", "/author/", "/topic/", "/list/")
+
+
+def _og_skipped(url: str) -> bool:
+    low = (url or "").lower()
+    if any(host in low for host in _OG_SKIP_HOSTS):
+        return True
+    path = low.split("?", 1)[0]
+    return any(part in path for part in _OG_LIST_PAGE_PARTS)
+
+
+def page_image_candidates(page: str, base: str, include_body: bool = True) -> list:
+    """一个来源页上的图片候选，按可信度排序。
+
+    三层：og:image（含 twitter:image / image_src）→ 正文 <img>。
+    为什么必须有第二层：og:image 只有英文媒体和部分官网会写，中文站基本都是空的，
+    实测 12 个来源页里 og:image 命中 0 张，而同一批页面的正文图能出 4~8 张。
+    include_body=False 时只认 og:image（要精度不要召回的场合）。
+    """
+    out: list = []
+    meta = _og_meta_image(page)
+    if meta:
+        url = valid_image_url(urljoin(base, meta))
+        if url:
+            out.append(url)
+    if not include_body:
+        return out
+    scored = []
+    for m in _IMG_TAG_RE.finditer(page):
+        tag = m.group(0)
+        src = _IMG_SRC_RE.search(tag)
+        if not src:
+            continue
+        raw = html.unescape(src.group(1)).strip()
+        if not raw or raw.startswith("data:"):
+            continue
+        url = valid_image_url(urljoin(base, raw))
+        if not url or url in out:
+            continue
+        w = _IMG_W_RE.search(tag)
+        width = int(w.group(1)) if w else 0
+        # 声明了宽度且很小的，是图标/分隔线，不用浪费一次下载
+        if 0 < width < _OG_ICON_PX:
+            continue
+        # 声明了宽度的优先（宽度大的通常是正文图，不是导航栏图标）；没声明的按出现顺序
+        scored.append((width, len(scored), url))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    for _, _order, url in scored:
+        if not _og_junk(url) and url not in out:
+            out.append(url)
+    return out
+
+
+def _page_og_image(cfg: dict, page: dict, deadline: float) -> dict | None:
+    """单个来源页：抓页 → 列图片候选 → 验尺寸 → 挑一张。
+
+    规则：og:image 是站点作者自己指定的封面，验过尺寸就用它，不多试；
+    只有退到正文 <img> 时才多试几张，取**面积最大**的那张
+    （实测正文里混着二维码和站头横幅，而"第一张够大的"经常就是它们）。
+    """
+    left = deadline - time.time()
+    if left <= 0.3:
+        return None
+    body = _page_fetch(page["url"], cfg, max(1.5, min(3.0, left)))
+    if not body:
+        return None
+
+    meta = _og_meta_image(body)
+    meta_url = valid_image_url(urljoin(page["url"], meta)) if meta else None
+    allow_body = bool(cfg.get("image_og_page_images", True))
+    best: tuple = (0, "", b"")            # (面积, url, 字节)
+    tries = 0
+    for img in page_image_candidates(body, page["url"], allow_body):
+        if _og_junk(img):
+            continue
+        left = deadline - time.time()
+        if left <= 0.3 or tries >= _OG_IMG_TRIES:
+            break
+        tries += 1
+        data = _probe_image(cfg, img, max(1.5, min(3.0, left)))
+        if data is None:
+            continue
+        if img == meta_url:               # 作者指定的封面，直接用
+            best = (1 << 62, img, data)
+            break
+        size = imgproc.size_of(data) or (0, 0)
+        area = size[0] * size[1]
+        if area > best[0]:
+            best = (area, img, data)
+    if not best[1]:
+        return None
+    return {"url": best[1], "title": page.get("title") or "", "data": best[2],
+            "page": page["url"]}
+
+
+_OG_CACHE: dict = {}
+_OG_CACHE_TTL = 600
+_OG_CACHE_LOCK = threading.Lock()
+
+
+def og_image_search(cfg: dict, query: str, limit: int) -> list:
+    """官方检索 → 来源页 URL → 页面的 og:image。返回 [{"url","title","data","page"}]。
+
+    分批抓：先抓前 3 页，够数就停（常见情况一条都不用多抓），不够再抓下一批。
+    整段受 image_og_timeout 约束——功能机页面的等待预算是一条，不是每个 URL 一条。
+    """
+    if limit <= 0 or not (query or "").strip():
+        return []
+    key = (query.strip(), limit)
+    now = time.time()
+    with _OG_CACHE_LOCK:
+        hit = _OG_CACHE.get(key)
+        if hit and now - hit[0] < _OG_CACHE_TTL:
+            return [dict(item) for item in hit[1]]
+
+    deadline = now + _og_budget(cfg)
+    try:
+        pages_want = max(1, int(cfg.get("image_og_pages") or 6))
+    except (TypeError, ValueError):
+        pages_want = 6
+    try:
+        search_timeout = float(cfg.get("image_og_search_timeout") or 8)
+    except (TypeError, ValueError):
+        search_timeout = 8.0
+    search_timeout = max(1.5, min(search_timeout, _og_budget(cfg)))
+
+    pages = official_search_pages(cfg, query, pages_want, search_timeout)
+    if not pages:
+        print("[配图] 官方检索没给出结果页，查询：%s" % query[:30], flush=True)
+        return []
+
+    started = time.time()
+    found: list = []
+    # 一批并发抓 6 个来源页：整个批次的总耗时 ≈ 最慢那一页，不是六页相加。
+    for start in range(0, len(pages), 6):
+        if len(found) >= limit or time.time() >= deadline:
+            break
+        wave = pages[start:start + 6]
+        got = _og_wave(cfg, wave, deadline)
+        found.extend(got)
+        for item in got:
+            print("[配图] og:image 命中：%s" % item["page"][:70], flush=True)
+    found = found[:limit]
+    print("[配图] 官方检索 %d 个来源页，og:image 拿到 %d 张（%.1fs）"
+          % (len(pages), len(found), time.time() - started), flush=True)
+
+    if found:
+        with _OG_CACHE_LOCK:
+            _OG_CACHE[key] = (time.time(), [dict(i) for i in found])
+            if len(_OG_CACHE) > 50:                 # 别无限增长
+                for old in sorted(_OG_CACHE.items(), key=lambda kv: kv[1][0])[:25]:
+                    _OG_CACHE.pop(old[0], None)
+    return found
+
+
+def _og_wave(cfg: dict, pages: list, deadline: float) -> list:
+    """一批页面并发抓（保持原有的相关度顺序返回）。"""
+    if not pages:
+        return []
+    slots: list = [None] * len(pages)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(pages))
+    try:
+        futures = {pool.submit(_page_og_image, cfg, page, deadline): i
+                   for i, page in enumerate(pages)}
+        wait = max(0.5, deadline - time.time())
+        try:
+            for fut in concurrent.futures.as_completed(futures, timeout=wait):
+                idx = futures[fut]
+                try:
+                    slots[idx] = fut.result()
+                except Exception:               # noqa: BLE001 单页失败不影响其它页
+                    slots[idx] = None
+        except concurrent.futures.TimeoutError:
+            pass                                # 到点就走人，用已拿到的
+    finally:
+        pool.shutdown(wait=False)               # 不阻塞：超时线程自己在 3.5s 内结束
+    return [item for item in slots if item]
+
+
 def search_supplementary(cfg: dict, text: str, has_user_image: bool,
-                         history: list | None = None) -> list:
-    """文字提问补图的第一步：只搜不存，返回 [{"url","title"}]。
+                         history: list | None = None,
+                         source: str = "") -> list:
+    """文字提问补图的第一步：只搜不存，返回 [{"url","title"[,"data"]}]。
 
     必须在调用模型**之前**跑——拿到张数才能告诉模型「末尾会附图」，
     否则模型会老实回答「爱丽丝不能发图」，然后页面在下面硬贴两张，自相矛盾。
 
     history 用于延续性指令的实体回退（「重新找图」的搜索对象在上一轮）。
+    source 是本轮选中的搜索来源：只有官方来源才能走「检索 → 来源页 → og:image」。
     """
     if has_user_image:
         return []
@@ -1021,19 +1430,67 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
         limit = 0
     if limit <= 0 or not wants_images(cfg, text):
         return []
-    return bing_image_search(cfg, text, limit, history)
+
+    mode = str(cfg.get("image_search") or "off").strip().lower()
+    if mode not in ("official", "bing"):
+        return []
+
+    query = image_query(cfg, text, history)
+    if not query:
+        return []
+
+    found: list = []
+    fallback = (mode == "bing") or bool(cfg.get("image_og_bing_fallback", True))
+
+    if mode == "bing" or not og_source_available(cfg, source):
+        # 老方案 / 当前来源不是官方：只有 Bing 一条路
+        return bing_image_search(cfg, query, limit, history) if fallback else []
+
+    # 官方链路 + Bing **同时开跑**，官方拿到图就用官方的，没拿到直接用 Bing 已经跑完的结果。
+    # 串行等两条链路会白白多花 3 秒，而这两件事本来互不依赖。
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    bing_fut = None
+    if fallback:
+        bing_fut = pool.submit(bing_image_search,
+                               dict(cfg, image_search_timeout=_og_budget(cfg)),
+                               query, limit, history)
+    started = time.time()
+    try:
+        found = og_image_search(cfg, query, limit)
+    except Exception as exc:                    # noqa: BLE001 配图绝不能拖垮回答
+        print("[配图] 官方链路异常：%s: %s" % (type(exc).__name__, str(exc)[:80]), flush=True)
+        found = []
+    if not found and bing_fut is not None:
+        try:
+            found = bing_fut.result(timeout=_og_budget(cfg)) or []
+        except Exception:                       # noqa: BLE001 Bing 失败就当没有
+            found = []
+    pool.shutdown(wait=False)
+    if not found:
+        print("[配图] 官方来源页与 Bing 都没有可用图（%.1fs），查询：%s"
+              % (time.time() - started, query[:30]), flush=True)
+    return found
 
 
 def attach_images(cfg: dict, items: list) -> list:
-    """补图第二步：把搜到的 URL 落成短 ID 并丢进缩图队列，返回 [短 ID]。"""
+    """补图第二步：把搜到的 URL 落成短 ID，返回 [短 ID]。
+
+    og:image 链路在挑选时已经下载过原图字节（item["data"]），就地缩好落盘，
+    首屏就能命中，不再排进缩图队列重下一次。Bing 链路没有字节，照旧排队。
+    """
     idents = []
     for item in items or []:
         try:
             ident = save_image_ref(item["url"])
         except (OSError, KeyError):
             continue
+        data = item.get("data")
+        thumb = imgproc.shrink(data, width=thumb_width(cfg)) if data else None
+        if thumb:
+            _save_thumb(ident, thumb)          # 字节已在手上：立刻出图，首屏命中
+        else:
+            queue_thumb(ident, item["url"], cfg)
         idents.append(ident)
-        queue_thumb(ident, item["url"], cfg)
     if idents:
         print("[配图] 命中触发词，补搜 %d 张" % len(idents), flush=True)
     return idents
@@ -1078,8 +1535,8 @@ def image_notice(count: int) -> str:
 
 
 def image_capable(cfg: dict) -> bool:
-    """配置里有没有任何一条配图能力（Bing 补图 或 官方结果图）。"""
-    if str(cfg.get("image_search") or "off").strip().lower() == "bing":
+    """配置里有没有任何一条配图能力（文字补图 或 官方结果图）。"""
+    if str(cfg.get("image_search") or "off").strip().lower() in ("bing", "official"):
         return True
     try:
         return int(cfg.get("image_result_max") or 0) > 0
@@ -2127,7 +2584,8 @@ class Handler(BaseHTTPRequestHandler):
                 # 配图先搜后答：先拿到图，才能在 system 里如实告诉模型「末尾会附图」。
                 # 否则模型会回答「爱丽丝不能发图」，页面又在下面硬贴两张，自相矛盾。
                 # 否定指令（「别贴图」）已经在 wants_images 里被否决，这里不用再判一次。
-                found = (search_supplementary(cfg, message, bool(image_url), history)
+                found = (search_supplementary(cfg, message, bool(image_url), history,
+                                              source=source)
                          if img_on and not image_url else [])
                 started = time.time()
                 reply, err, added = call_deepseek(
@@ -2243,6 +2701,14 @@ def main() -> int:
     else:
         img_desc = "开但未装 Pillow，只能直跳原图（可能显示为色块）"
     print("  配图： %s" % img_desc)
+    # 文字提问补图走哪条链路——出图不对时先看这一行
+    img_mode = str(cfg.get("image_search") or "off").strip().lower()
+    img_src = {
+        "official": "官方检索→来源页 og:image",
+        "bing": "Bing 图片搜索",
+        "off": "关（文字提问不配图）",
+    }.get(img_mode, "关（未知取值 %s）" % img_mode)
+    print("  补图： %s" % img_src)
     # 人设单独打一行：怀疑「提示词没生效」时，先看这里是不是 0 字
     sp_len = len((cfg.get("system_prompt") or "").strip())
     print("  人设： %s" % (f"{sp_len} 字（system_prompt 已加载）" if sp_len

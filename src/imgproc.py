@@ -37,6 +37,21 @@ def _flatten(im):
     return im
 
 
+def size_of(raw: bytes) -> tuple[int, int] | None:
+    """只读文件头拿像素尺寸（不整图解码，几十毫秒）；失败返回 None。
+
+    用途：在挑选配图时挡掉 32×32 的站点图标 —— 它们同样是合法 og:image，
+    但放到 240px 的页面上就是一张糊点，比没有图更糟。
+    """
+    if not HAVE_PIL or not raw:
+        return None
+    try:
+        im = Image.open(io.BytesIO(raw))
+        return im.size
+    except Exception:
+        return None
+
+
 def shrink(raw: bytes, width: int = DEFAULT_WIDTH, quality: int = DEFAULT_QUALITY,
            max_bytes: int = MAX_BYTES) -> bytes | None:
     """把图片字节缩成宽 width 的小 JPEG；失败返回 None（调用方退回原图）。

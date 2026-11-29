@@ -612,6 +612,181 @@ class FeatureTests(unittest.TestCase):
             # 没命中触发词 → 不搜
             self.assertEqual(app.supplementary_images(cfg, "今天天气", False), [])
 
+    # ------------------------------------------------ 官方检索 → 来源页 og:image
+    @staticmethod
+    def _result_blocks(*items) -> list:
+        """造一批官方搜索结果块（*items 是 (url, title, snippet) 三元组）。"""
+        return [{
+            "type": "web_search_tool_result", "kind": "search",
+            "content": [{"type": "web_search_result", "url": u, "title": t, "snippet": s}
+                        for u, t, s in items],
+        }]
+
+    def test_og_meta_image_patterns(self):
+        cases = [
+            ('<meta property="og:image" content="https://a.com/1.jpg">', "https://a.com/1.jpg"),
+            ("<meta content='https://a.com/2.jpg' property='og:image'>", "https://a.com/2.jpg"),
+            ('<meta property="og:image:secure_url" content="https://a.com/s.jpg">',
+             "https://a.com/s.jpg"),
+            ('<meta name="twitter:image" content="https://a.com/3.jpg">', "https://a.com/3.jpg"),
+            ('<link rel="image_src" href="https://a.com/4.jpg">', "https://a.com/4.jpg"),
+            # 属性里有 HTML 实体必须先还原，否则 URL 带着 &amp; 去下载必然 404
+            ('<meta property="og:image" content="https://a.com/5.jpg?a=1&amp;b=2">',
+             "https://a.com/5.jpg?a=1&b=2"),
+        ]
+        for page, want in cases:
+            self.assertEqual(app._og_meta_image(page), want, page)
+        self.assertEqual(app._og_meta_image("<html>没有任何 meta</html>"), "")
+
+    def test_og_junk_and_skipped(self):
+        for bad in ("https://a.com/favicon.ico", "https://a.com/logo.png",
+                    "https://a.com/x/avatar.jpg", "https://a.com/a.svg",
+                    "https://a.com/placeholder.png"):
+            self.assertTrue(app._og_junk(bad), bad)
+        for good in ("https://a.com/photo/2026/07/x.jpg", "https://a.com/a.png"):
+            self.assertFalse(app._og_junk(good), good)
+        # 403 站点与分类/列表页都不占抓取名额
+        self.assertTrue(app._og_skipped("https://www.zhihu.com/question/1"))
+        self.assertTrue(app._og_skipped("https://m.moehui.com/category/freepack/x"))
+        self.assertFalse(app._og_skipped("https://www.moehui.com/311234.html"))
+
+    def test_page_image_candidates_layers(self):
+        body = (
+            '<meta property="og:image" content="/hero.jpg">'
+            '<img src="/icon.png" width="16">'
+            '<img src="/big.jpg" width="1200">'
+            '<img data-src="/lazy.jpg">'
+            '<img src="data:image/gif;base64,AAA">'
+        )
+        got = app.page_image_candidates(body, "https://site.com/news/1.html")
+        self.assertEqual(got[0], "https://site.com/hero.jpg")
+        self.assertIn("https://site.com/big.jpg", got)
+        self.assertIn("https://site.com/lazy.jpg", got)
+        self.assertNotIn("https://site.com/icon.png", got)          # 声明 16px = 图标
+        self.assertFalse(any(u.startswith("data:") for u in got))
+        self.assertLess(got.index("https://site.com/big.jpg"),
+                        got.index("https://site.com/lazy.jpg"))
+        # 没有 og:image 时，正文 <img> 就是唯一来源（中文站点大多数如此）
+        self.assertEqual(app.page_image_candidates(
+            '<img src="/only.jpg" width="800">', "https://site.com/a.html"),
+            ["https://site.com/only.jpg"])
+        # 关掉正文图兜底：只认作者指定的 og:image（要精度不要召回）
+        self.assertEqual(app.page_image_candidates(
+            '<meta property="og:image" content="/x.jpg">'
+            '<img src="/big.jpg" width="1200">',
+            "https://site.com/a.html", include_body=False), ["https://site.com/x.jpg"])
+
+    def test_official_search_pages_parses_ranks_and_retries(self):
+        cfg = base_cfg("deepseek")
+        blocks = self._result_blocks(
+            ("https://www.zhihu.com/q/1", "柴犬怎么养", "摘要"),
+            ("https://site.com/a", "柴犬 品种", "柴犬 介绍"),
+            ("https://site.com/a", "重复", "重复"),
+            ("https://site.com/b", "无关标题", "无关"),
+        )
+        with mock.patch.object(app, "post_messages", return_value=(blocks, None)):
+            pages = app.official_search_pages(cfg, "柴犬", 5, 5)
+        self.assertEqual([p["url"] for p in pages],
+                         ["https://site.com/a", "https://site.com/b"])
+
+        # 第一次没触发搜索 → 补一次（实测同一条查询两次结果差别很大）
+        calls = []
+
+        def fake_post(c, payload):
+            calls.append(payload)
+            return ([], None) if len(calls) == 1 else (blocks, None)
+
+        with mock.patch.object(app, "post_messages", side_effect=fake_post):
+            pages = app.official_search_pages(cfg, "柴犬", 5, 5)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(pages), 2)
+        self.assertTrue(app._og_has_results(blocks))
+        self.assertFalse(app._og_has_results([{"type": "text", "text": "x"}]))
+
+    def test_og_image_search_picks_first_usable_and_caches(self):
+        cfg = base_cfg("deepseek")
+        cfg["image_search"] = "official"
+        pages = [
+            {"url": "https://site.com/1.html", "title": "a", "snippet": ""},
+            {"url": "https://site.com/2.html", "title": "b", "snippet": ""},
+        ]
+
+        def fake_page(url, c, timeout):
+            return ('<meta property="og:image" content="/p.jpg">'
+                    if url.endswith("2.html") else "<html>没有图</html>")
+
+        with mock.patch.object(app, "official_search_pages", return_value=pages) as sp, \
+             mock.patch.object(app, "_page_fetch", side_effect=fake_page), \
+             mock.patch.object(app, "_probe_image", return_value=b"\xff\xd8data"):
+            app._OG_CACHE.clear()
+            items = app.og_image_search(cfg, "柴犬", 2)
+            again = app.og_image_search(cfg, "柴犬", 2)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["url"], "https://site.com/p.jpg")
+        self.assertEqual(items[0]["page"], "https://site.com/2.html")
+        self.assertEqual(items[0]["data"], b"\xff\xd8data")
+        self.assertEqual(again[0]["url"], "https://site.com/p.jpg")
+        self.assertEqual(sp.call_count, 1)          # 第二次命中缓存，不再检索
+
+    def test_supplementary_official_prefers_og_then_bing(self):
+        cfg = base_cfg("deepseek")
+        cfg["image_search"] = "official"
+        og = [{"url": "https://a.com/og.jpg", "title": "", "data": b"x",
+               "page": "https://p/1"}]
+        bing = [{"url": "https://b.com/1.jpg", "title": "猫"}]
+        with mock.patch.object(app, "og_image_search", return_value=og), \
+             mock.patch.object(app, "bing_image_search", return_value=bing):
+            got = app.search_supplementary(cfg, "来一张猫的图片", False, [], "deepseek")
+        self.assertEqual(got, og)                   # 官方拿到图就用官方
+        with mock.patch.object(app, "og_image_search", return_value=[]), \
+             mock.patch.object(app, "bing_image_search", return_value=bing) as b:
+            got = app.search_supplementary(cfg, "来一张猫的图片", False, [], "deepseek")
+        self.assertEqual(got, bing)                 # 官方没图则用并行跑完的 Bing
+        b.assert_called_once()
+        # 来源切到 tavily 时没有官方检索能力，只剩 Bing
+        with mock.patch.object(app, "og_image_search") as og_call, \
+             mock.patch.object(app, "bing_image_search", return_value=bing):
+            app.search_supplementary(cfg, "来一张猫的图片", False, [], "tavily")
+        og_call.assert_not_called()
+
+    def test_attach_images_uses_prefetched_bytes(self):
+        cfg = base_cfg("deepseek")
+        with mock.patch.object(app, "save_image_ref", return_value="d" * 16), \
+             mock.patch.object(app.imgproc, "shrink", return_value=b"\xff\xd8thumb"), \
+             mock.patch.object(app, "_save_thumb") as saved, \
+             mock.patch.object(app, "queue_thumb") as queued:
+            idents = app.attach_images(cfg, [{"url": "https://a.com/1.jpg",
+                                              "data": b"\xff\xd8xx"}])
+        self.assertEqual(idents, ["d" * 16])
+        saved.assert_called_once()                  # 字节在手就直接落盘
+        queued.assert_not_called()
+        with mock.patch.object(app, "save_image_ref", return_value="e" * 16), \
+             mock.patch.object(app, "queue_thumb") as queued2:
+            app.attach_images(cfg, [{"url": "https://a.com/2.jpg"}])
+        queued2.assert_called_once()                # 没有字节才排队
+
+    def test_probe_image_rejects_tiny(self):
+        if not app.imgproc.HAVE_PIL:
+            self.skipTest("未安装 Pillow")
+        import io
+
+        from PIL import Image
+        cfg = base_cfg("deepseek")
+
+        def make(w, h):
+            buf = io.BytesIO()
+            Image.new("RGB", (w, h), (10, 120, 200)).save(buf, "JPEG")
+            return buf.getvalue()
+
+        with mock.patch.object(app, "_download_image", return_value=make(32, 32)):
+            self.assertIsNone(app._probe_image(cfg, "https://a.com/i.png", 2))
+        big = make(800, 600)
+        with mock.patch.object(app, "_download_image", return_value=big):
+            self.assertEqual(app._probe_image(cfg, "https://a.com/b.jpg", 2), big)
+        # 磁盘上一张都没有时也必须能出结果（下载失败）
+        with mock.patch.object(app, "_download_image", return_value=None):
+            self.assertIsNone(app._probe_image(cfg, "https://a.com/c.jpg", 2))
+
     def test_source_bar_visible_with_single_provider(self):
         """只有一个来源时也必须显示「官方 / 关」，否则用户看不到搜索方式。"""
         cfg = base_cfg("deepseek")

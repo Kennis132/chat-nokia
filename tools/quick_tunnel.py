@@ -7,8 +7,8 @@
 
 做四件事：
   1. 清掉上次遗留的 quick tunnel 进程
-     —— 只认两种来源：本脚本写的 pidfile、固定 metrics 端口上的监听者；
-        因此绝不会误伤 Windows 服务方式运行的 token 隧道
+     —— 只认两种来源：本脚本写的 pidfile、本项目固定 metrics 端口上的监听者；
+        因此绝不会误伤 Windows 服务方式运行的 token 隧道，也不会碰到别的项目
   2. 启动 cloudflared quick tunnel
   3. 从输出里抓出 https://xxx.trycloudflare.com 域名，
      写入 data/tunnel_url.txt、复制到剪贴板
@@ -19,15 +19,19 @@
     python tools/quick_tunnel.py --port 8080
     python tools/quick_tunnel.py --url http://127.0.0.1:9000
     python tools/quick_tunnel.py --no-verify      # 跳过公网可达性验证
+    python tools/quick_tunnel.py --detach         # 脱离当前会话常驻，拿完域名就返回
+    python tools/quick_tunnel.py --stop           # 停掉常驻的隧道
 
-停止：在本窗口按 Ctrl+C
+停止：前台按 Ctrl+C；常驻用 --stop
 
 注意：quick tunnel 的域名每次启动都会变化，这是 Cloudflare 免费模式的固有限制。
+     免费隧道也没有在线时长保证（实测约 22 分钟会静默失联），断了就是断了，只能重开。
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
 import socket
@@ -53,15 +57,29 @@ CF_CANDIDATES = (
     r"C:\Program Files\cloudflared\cloudflared.exe",
 )
 
-# 固定 metrics 端口，用来精确识别"我们自己启动的"隧道进程。
+# 本项目专属 metrics 端口，用来精确识别"我们自己启动的"隧道进程。
 # 不固定的话 cloudflared 会在 20241-20245 里动态挑一个，而 20241 已被
-# Windows 服务方式运行的 token 隧道占用，容易混淆，也导致无法按端口认人。
-METRICS_PORT = 20299
+# Windows 服务方式运行的 token 隧道占用，容易混淆，也无法按端口认人。
+# 历史上用过 20299，与 news-nokia 撞车（两个项目会互相把对方的隧道杀掉），
+# 现在固定 20301，且可用 --metrics-port 覆盖。
+METRICS_PORT = 20301
+LEGACY_METRICS_PORTS = (20299,)
+
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_NO_WINDOW = 0x08000000
 
 
 def log(msg: str = "") -> None:
-    """同时输出到控制台和 data/tunnel.log（日志便于事后排错）。"""
-    print(msg, flush=True)
+    """同时输出到控制台和 data/tunnel.log（日志便于事后排错）。
+
+    控制台这一半必须包住：脱离会话后（WMI 创建的子进程）根本没有 stdout，
+    裸 print 会抛异常把整个常驻进程打死，表现成「隧道开了几分钟就没了」。
+    """
+    try:
+        print(msg, flush=True)
+    except Exception:                       # noqa: BLE001 没有控制台是正常情况
+        pass
     try:
         with LOG_FILE.open("a", encoding="utf-8") as fh:
             fh.write(msg + "\n")
@@ -134,11 +152,16 @@ def _pids_listening_on(port: int) -> list[int]:
     return pids
 
 
-def cleanup_old_tunnels() -> int:
+def cleanup_old_tunnels(metrics_port: int = METRICS_PORT,
+                        reap_legacy: bool = False) -> int:
     """清掉遗留的 quick tunnel 进程，返回清掉的数量。
 
     只认两种来源，因此绝不会误伤 Windows 服务方式运行的 token 隧道
-    （它用的是默认 metrics 端口 20241，且不由本脚本启动）。
+    （它用的是默认 metrics 端口 20241，且不由本脚本启动），
+    也不会误伤别的项目（各自固定各自的 metrics 端口）。
+
+    历史端口 20299 现在归 news-nokia 用，**默认只提示不杀**：
+    杀了等于替隔壁项目关隧道，正是这次要修的毛病。
     """
     targets: list[tuple[int, str]] = []
 
@@ -153,10 +176,22 @@ def cleanup_old_tunnels() -> int:
         except OSError:
             pass
 
-    # 来源二：固定 metrics 端口上的监听者
-    for pid in _pids_listening_on(METRICS_PORT):
+    # 来源二：本项目 metrics 端口上的监听者
+    for pid in _pids_listening_on(metrics_port):
         if all(pid != p for p, _ in targets):
-            targets.append((pid, f"metrics 端口 {METRICS_PORT}"))
+            targets.append((pid, f"metrics 端口 {metrics_port}"))
+
+    # 历史端口：可能是本项目的老孤儿，也可能是隔壁项目的隧道，先认人再说
+    for legacy in LEGACY_METRICS_PORTS:
+        if legacy == metrics_port:
+            continue
+        for pid in _pids_listening_on(legacy):
+            if all(pid != p for p, _ in targets):
+                if reap_legacy:
+                    targets.append((pid, f"历史 metrics 端口 {legacy}"))
+                else:
+                    log(f"      [提示] 端口 {legacy} 上有 cloudflared（PID {pid}）。"
+                        f"该端口已让给别的项目，本次不动它。")
 
     killed = 0
     for pid, src in targets:
@@ -253,11 +288,191 @@ def copy_to_clipboard(text: str) -> bool:
         return False
 
 
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def stop_tunnel(metrics_port: int = METRICS_PORT) -> int:
+    """停掉常驻的隧道（pidfile + 本项目 metrics 端口上的 cloudflared）。"""
+    pids: list[int] = []
+    if PID_FILE.exists():
+        try:
+            pids.append(int(PID_FILE.read_text(encoding="utf-8").strip()))
+        except (ValueError, OSError):
+            pass
+    for pid in _pids_listening_on(metrics_port):
+        if pid not in pids:
+            pids.append(pid)
+    stopped = 0
+    for pid in pids:
+        if not _is_cloudflared_pid(pid):
+            continue
+        how = _terminate(pid)
+        if how:
+            log(f"已停止隧道 PID {pid}（{how}）。")
+            stopped += 1
+        else:
+            log(f"[警告] 无法停止 PID {pid}，请手动结束该 cloudflared 进程。")
+    try:
+        PID_FILE.unlink()
+    except OSError:
+        pass
+    if not stopped:
+        log("没有正在运行的隧道。")
+    return 0
+
+
+def _quote(arg: str) -> str:
+    return '"%s"' % arg if (" " in arg or "\t" in arg) else arg
+
+
+def _ps_quote(text: str) -> str:
+    """PowerShell 单引号字符串。"""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _spawn_wmi(cmd: list[str]) -> bool:
+    """用 WMI 创建进程：父进程变成 WmiPrvSE.exe，彻底脱离调用者的进程树。
+
+    为什么不能只靠 DETACHED_PROCESS：实测在这台机器上，`--detach` 拉起的子进程
+    会在发起命令结束的那一刻被一起带走（隧道开了几十秒就没了），
+    而 WMI 创建出来的进程没有这个问题（news-nokia 早就是这么做的）。
+    """
+    if os.name != "nt":
+        return False
+    line = " ".join(_quote(part) for part in cmd)
+    script = ("$r = ([wmiclass]'Win32_Process').Create(%s, %s); "
+              "if ($r.ReturnValue -ne 0) { exit 1 }"
+              % (_ps_quote(line), _ps_quote(str(ROOT_DIR))))
+    try:
+        done = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=40,
+        )
+        return done.returncode == 0
+    except Exception:                       # noqa: BLE001 没 powershell 就退回 Popen
+        return False
+
+
+def _spawn_popen(cmd: list[str]) -> bool:
+    try:
+        subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True, cwd=str(ROOT_DIR),
+            creationflags=(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+                           | CREATE_NO_WINDOW),
+        )
+        return True
+    except OSError:
+        return False
+
+
+def _spawn_detached(cmd: list[str]) -> bool:
+    if _spawn_wmi(cmd):
+        return True
+    log("      [提示] WMI 创建失败，退回 DETACHED_PROCESS（可能随命令结束而退出）。")
+    return _spawn_popen(cmd)
+
+
+def _wait_new_url(before: float, timeout: float) -> str:
+    """等子进程写出一份新的 tunnel_url.txt。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _mtime(URL_FILE) != before:
+            url = URL_FILE.read_text(encoding="utf-8").strip()
+            if url:
+                return url
+        time.sleep(1)
+    return ""
+
+
+def _wait_tunnel_ready(url: str, metrics_port: int, timeout: float):
+    """确认隧道真的连上了边缘。返回 True / None（本机判不了）/ False（确实没通）。
+
+    为什么必须验：实测过一次「域名已分配，但 1 秒后 cloudflared 因 DNS
+    SRV 解析失败退出」，此时地址是死的，直接报成功等于骗人。
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _pids_listening_on(metrics_port):
+            return False                    # metrics 没了 = cloudflared 已退出
+        ok, detail = verify_public(url)
+        if ok is True:
+            log(f"      公网已通：{detail}")
+            return True
+        if ok is None:
+            # 本机 DNS 负缓存，历史上很常见；没法判定就当能用，交给真机
+            log(f"      本机无法判定：{detail}")
+            return None
+        log(f"      还没通（{detail[:60]}），等 3 秒再看…")
+        time.sleep(3)
+    return False
+
+
+def detach_run(args) -> int:
+    """脱离当前会话重新拉起自己，**确认公网真的通了**才返回（常驻模式）。
+
+    为什么需要它：前台跑就等于绑在终端上，终端一关隧道就没了，
+    表现为「隧道莫名掉线」。DETACHED_PROCESS 拉起的子进程没有控制台，
+    父进程退出、shell 被杀都影响不到它。
+
+    为什么带重试：免费 quick tunnel 起不来多半是 DNS SRV 解析抖一下，
+    重开一次就好（实测第一次死、第二次 3 秒就通）。不重试就只能靠人守着。
+    """
+    for attempt in range(1, 4):
+        if attempt > 1:
+            log(f"      第 {attempt}/3 次重试…")
+            time.sleep(2)
+        before = _mtime(URL_FILE)
+        cmd = [sys.executable, str(Path(__file__).resolve()),
+               "--port", str(args.port), "--metrics-port", str(args.metrics_port),
+               "--no-verify", "--_child"]
+        if args.url:
+            cmd += ["--url", args.url]
+        if not _spawn_detached(cmd):
+            log("[错误] 无法创建后台进程。")
+            return 1
+
+        url = _wait_new_url(before, 60)
+        if not url:
+            log("[警告] 60 秒内没拿到域名。")
+            continue
+        log(f"      已分配域名：{url}")
+        state = _wait_tunnel_ready(url, args.metrics_port, 25)
+        if state is False:
+            log("[警告] 域名已分配但公网不通，cloudflared 多半已退出，换一个重来。")
+            continue
+
+        log()
+        log("=" * 60)
+        log("  隧道已在后台常驻（本窗口可以关掉）")
+        log(f"    {url}")
+        log("  停止：python tools/quick_tunnel.py --stop")
+        log(f"  日志：{LOG_FILE.relative_to(ROOT_DIR)}")
+        log("=" * 60)
+        return 0
+
+    log("[错误] 三次都没起来，请看 data/tunnel.log。")
+    return 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="NokiaWeb Quick Tunnel 启动器")
     parser.add_argument("--port", type=int, default=8000, help="本地服务端口（默认 8000）")
     parser.add_argument("--url", default="", help="直接指定本地源地址，覆盖 --port")
     parser.add_argument("--no-verify", action="store_true", help="跳过公网可达性验证")
+    parser.add_argument("--metrics-port", type=int, default=METRICS_PORT,
+                        help=f"cloudflared 的 metrics 端口（默认 {METRICS_PORT}，"
+                             "按端口认人，改了才认得出孤儿）")
+    parser.add_argument("--detach", action="store_true",
+                        help="脱离当前会话常驻（拿到域名即返回）")
+    parser.add_argument("--stop", action="store_true", help="停掉常驻的隧道")
+    parser.add_argument("--reap-legacy", action="store_true",
+                        help="连带清理历史 metrics 端口上的 cloudflared（可能属于别的项目）")
+    parser.add_argument("--_child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     try:                                       # Windows 控制台中文输出
@@ -265,6 +480,11 @@ def main() -> int:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+
+    if args.stop:
+        return stop_tunnel(args.metrics_port)
+    if args.detach:
+        return detach_run(args)
 
     origin = args.url or f"http://127.0.0.1:{args.port}"
 
@@ -284,7 +504,7 @@ def main() -> int:
         return 1
 
     log(f"[1/4] 清理遗留的隧道进程…")
-    n = cleanup_old_tunnels()
+    n = cleanup_old_tunnels(args.metrics_port, args.reap_legacy)
     log(f"      清理完成（终止 {n} 个）。")
     log()
 
@@ -301,7 +521,7 @@ def main() -> int:
     log("[3/4] 启动隧道，等待分配域名…")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     args_cf = [cf, "tunnel", "--url", origin, "--no-autoupdate",
-               "--metrics", f"127.0.0.1:{METRICS_PORT}"]
+               "--metrics", f"127.0.0.1:{args.metrics_port}"]
 
     proc = subprocess.Popen(
         args_cf, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
