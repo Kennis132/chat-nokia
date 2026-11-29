@@ -1,7 +1,10 @@
-# NokiaWeb 部署指南
+# chat-nokia
 
 一个**零 JavaScript** 的极简 AI 对话页，专为功能机与代理型浏览器（Nokia 220 4G +
-Opera Mini 4.4.34）设计，靠 frp 之类的内网穿透暴露到公网即可使用。
+Opera Mini 4.4.34）设计。默认人格是天童爱丽丝（RPG 口吻），靠 Cloudflare 临时隧道
+或 frp 之类的内网穿透暴露到公网即可使用。
+
+仓库：<https://github.com/Kennis132/chat-nokia>（`data/` 与 `dist/` 不入库）
 
 - 核心只用 Python 3 标准库；**搜索结果配图**要缩图，需 `pip install Pillow`（可选，缺失只退化不出图）
 - 会话存在**服务端** `data/chat/*.jsonl`，一个会话一个文件，完整上下文（含工具调用）
@@ -27,7 +30,8 @@ Opera Mini 4.4.34）设计，靠 frp 之类的内网穿透暴露到公网即可�
 
 ### Windows
 
-双击 **`deploy\start.bat`**（会先杀掉占用 8000 端口的旧进程再启动）。
+- **前台调试**：双击 **`deploy\start.bat`**（会先清掉同端口的旧进程再启动，能看到实时输出）
+- **后台常驻**：双击 **`start-service.bat`**（解绑当前窗口，关掉窗口也不掉；日志进 `data\service.log`）
 
 ### Linux
 
@@ -43,15 +47,22 @@ chmod +x deploy/start.sh
 python src/app.py --host 127.0.0.1 --port 8000
 ```
 
-启动后会打印一行状态，看到这样就对了：
+启动后会打印一段状态，看到这样就对了：
 
 ```
 NokiaWeb 服务已启动
   地址： http://127.0.0.1:8000/
-  状态： 尚未配置 API Key，首次访问会显示输入页
+  状态： API Key 已配置（来源：data/config.json）
   会话： 服务端 data/chat/*.jsonl（每个会话一个文件，完整上下文）
-  口令： 未启用 —— 暴露公网前请设置 access_code
+  口令： 已启用（首次访问需输入）
+  联网： 开（官方服务端搜索）
+  配图： 开（最多 2 张，缩到 220 px）
+  人设： 720 字（system_prompt 已加载）
+  停止： Ctrl+C
 ```
+
+> **「人设」那一行的数字就是自检点**：它等于 `data/config.json` 里 `system_prompt`
+> 的字数。改完人设重启，数字跟着变才说明真的加载了；还是旧数字就是读错了文件。
 
 然后浏览器打开 `http://127.0.0.1:8000/`，**在电脑上**填一次 API Key，即可开始对话。
 
@@ -114,19 +125,30 @@ Opera Mini 4.4 没有文件上传，所以「贴图」是**图片链接**，不�
 
 官方图片搜索驱动不了纯文字（`queries` 恒为空数组），所以另有一条自建兜底：
 
-- 问句命中触发词（`image_search_keywords`，默认「图片/照片/壁纸/头像/插画/海报/表情包/搜图/找图/来几张/配图/图集/动图/摄影」）
-  且本条消息**没贴图**时，服务端在回答后补搜一次 Bing 图片。
+- **是否配图按三层判定**（`wants_images`），本条消息**没贴图**时才补搜：
+  1. **否定优先**：出现「别 / 不要 / 不用 / 停止 / 关掉 / 不想…」且后面 6 字内有
+     「贴图 / 配图 / 图」，直接判**不配图**。「别贴图」不会被当成要图（曾经会）。
+  2. **精确词**：内置 21 个（图片 / 照片 / 壁纸 / 头像 / 插画 / 海报 / 表情包 / 立绘 /
+     原图 / 搜图 / 找图 / 贴图 / 来几张 / 配图 / 图集 / 动图 / 摄影 / 重找 / 再找 /
+     重新找 / 换一张）。配置里的 `image_search_keywords` 是**追加**，不覆盖内置表。
+  3. **「X图」构词**：句子里还剩「图」就算要图，但先把「地图 / 图书 / 图表 / 示意图 /
+     流程图 / 思维导图 / 架构图 / 饼图…」等 19 个词整词涂掉，避免「地图怎么画」被误判。
 - 结果与官方图搜走同一条渲染路径：存短 ID、`record["images"]`、`<img src="/i/<id>" width="220">`。
 - 最多 `image_search_max` 张（默认 2）；`image_search` 设 `off` 可整条关掉；超时 `image_search_timeout`（默认 6 秒）。
-- **故意不放单独的「图」字**：「地图」「图书」「图表」会被误伤，改触发词请用 `image_search_keywords`。
 - Bing 改版 / 被挡 / 图全失效 → 静默当没搜到，**只是没图，不影响文字回答**。
 - 这是抓第三方页面，不是官方接口；实测取图到缩图每张 0.15~0.4 秒，整条链路约 0.4 秒。
-- **先搜后答**：命中触发词时先在调用模型前搜好，把张数写进本轮 system，
+- **先搜后答**：命中判定时先在调用模型前搜好，把张数写进本轮 system，
   回答里才会说「图在下面」——否则模型会老实回答「不能发图」，页面却在下面硬贴两张。
 - **图片链接带签名**：`/i/<id>?t=...`。Opera 转码服务器抓 `<img>` 时不带 Cookie，
   只靠 Cookie 鉴权的话真机上永远是破图。
-- **查询会先清洗**：「来几张柴犬的图片」只把「柴犬」交给 Bing，
-  整句会被带到推荐位、返回无关装饰图。
+- **查询会先清洗**：「来几张柴犬的图片」只把「柴犬」交给 Bing，动作词（重找、换一个地方搜、
+  贴在回复里）一并去掉；清洗后**没有有效实体**就回退到历史里最近一条含实体的用户消息；
+  仍找不到则**这轮不配图**——宁可没图，也不贴无关图。
+
+> **图质有天花板，别指望它什么都能搜对**。逐张下载核验过：搜「柴犬」准，搜「星塔旅人宣传图」
+> 能出新闻图，但「魔王新绘泳装图」回来的是印度教游行、「星塔旅人 魔王 泳装」是一盘肥牛卷。
+> Bing 中国站对**作品名 + 角色名 + 服装**这类中文 ACG 长尾基本不可用；换关键词也没用，
+> 属免费图源的固有限制，不是判定逻辑的 bug。
 
 ### 配图开关（页面上一键关）
 
@@ -161,16 +183,20 @@ Opera Mini 4.4 没有文件上传，所以「贴图」是**图片链接**，不�
 
 ---
 
-## 五、暴露到公网（frp）
+## 五、暴露到公网（Cloudflare 隧道 / frp）
 
 ### 拓扑
 
 ```
+# 方案 A：Cloudflare 临时隧道（本机开 cloudflared，不用自有域名）
+功能机 Opera Mini ──► Opera 转码服务器 ──► xxx.trycloudflare.com ──► cloudflared ──► 本机 8000
+
+# 方案 B：frp（需要一台公网服务器 + 域名）
 功能机 Opera Mini ──► Opera 转码服务器（海外）──► frps（你的公网服务器）──► frpc ──► 本机 8000
 ```
 
-`app.py` 绑 `127.0.0.1` 即可，**不需要**绑 `0.0.0.0`——frpc 和 app 在同一台机器上时，
-frpc 通过回环网络转发，更安全。
+`app.py` 绑 `127.0.0.1` 即可，**不需要**绑 `0.0.0.0`——cloudflared / frpc 和 app 在同一台机器上时，
+它们都通过回环网络转发，更安全。
 
 ### frpc 配置
 
@@ -202,6 +228,24 @@ frp 0.51 及更早版本用 INI 格式，文件里也附了对照写法。
    如果 frps 在境内且只对国内开放，真机可能连不上——这是穿透链路的问题，与本程序无关。
 3. **务必先在本地验证通再开穿透**：`python tools/selftest.py http://127.0.0.1:8000/`
 
+### Cloudflare 临时隧道（最省事，先用这个）
+
+双击 **`tunnel.bat`**，或 `python tools/quick_tunnel.py --port 8000`。
+不需要账号、不需要域名，几十秒后拿到 `https://xxx-yyy-zzz.trycloudflare.com`，
+脚本会写进 `data/tunnel_url.txt` 并复制到剪贴板。
+
+- 前置：本地服务已经在跑，否则隧道能开但访问是 502。
+- **免费隧道没有在线时长保证**：实测约 22 分钟静默失联，日志里没有 error，
+  只有一行「隧道已停止」。手机突然打不开时，先看 `cloudflared.exe` 还在不在。
+- **地址每次重开都变**（free 版不给固定域名），手机书签要跟着改。
+- ⚠️ **metrics 端口跨项目冲突**：脚本写死 `METRICS_PORT = 20299`，靠它认出
+  「上次留下的 cloudflared 孤儿」并清掉；而 **news-nokia 的隧道也用 20299**，
+  两个项目同时开隧道会互相杀掉。临时规避（不改文件）：
+
+  ```bash
+  python -c "import sys;sys.path.insert(0,'tools');import quick_tunnel as q;q.METRICS_PORT=20301;sys.argv=['x','--port','8000'];q.main()"
+  ```
+
 ### 长期运行（Linux）
 
 用 `deploy/nokiaweb.service`：
@@ -214,26 +258,30 @@ sudo systemctl status nokiaweb
 journalctl -u nokiaweb -f          # 看日志
 ```
 
-### 长期运行（Windows 看门狗）
+### 长期运行（Windows，推荐）
 
-`deploy/watchdog.ps1`：每分钟检查 3585 端口，没进程在听就自动拉起服务；
-服务的 stderr/stdout 追加落到 `data\service.log`（崩溃能留下 traceback，
-不再随隐藏控制台消失）。日志防膨胀：watchdog 超 1MB、service 超 5MB 各滚动一份 `.old`。
+双击 **`start-service.bat`**，或者命令行：
 
-安装（目标机跑一次，幂等）：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File deploy\watchdog.install.ps1
+```bash
+python tools/run_service.py --host 127.0.0.1 --port 8000 --detach   # 后台常驻，立刻返回
+python tools/run_service.py --stop                                  # 停掉常驻进程
+tail -f data/service.log                                           # 看日志（Git Bash）
 ```
 
-注册出来的计划任务 `NokiaWebWatchdog`：每 1 分钟 + 系统启动时触发，
-优先以 S4U 方式按当前用户运行（免存密码、不登录桌面也能起服务）；
-无管理员权限时自动降级为"仅登录后有效"的普通任务（开机自启退回 Startup 快捷方式）。
-`deploy/autostart.vbs` 也已改为登录时调用看门狗，让服务在登录后即刻就绪。
+`--detach` 用 `DETACHED_PROCESS` 拉起子进程（纯标准库，不需要管理员、不写计划任务）。
+子进程没有控制台，**父进程退出也不会带走它**；输出靠进程内 `dup2` 落到
+`data/service.log`——因为脱离控制台的进程拿不到 shell 的 `>>` 重定向。
 
-边界：看门狗只管"进程死了"。端口在听但服务假死，它查不出也不会杀
-（http.server 处理慢请求时并发探测会造成误杀）。手工立即拉起：直接跑一遍
-`watchdog.ps1` 即可。`data\watchdog.log` 记录它每次的动作（拉起/端口被占/滚动日志）。
+- PID 记在 `data/service.pid`，日志开头也会打一行 PID。
+- 端口已被占用时**拒绝启动**（退出码 3），不会静默双开抢同一份 `data/`。
+  探活用的是普通 socket：Windows 上 `ThreadingHTTPServer` 带 `SO_REUSEADDR`，
+  它的语义是「抢占」，两个进程能绑同一端口。
+- 开机自启：把 `start-service.bat` 的快捷方式丢进 `shell:startup` 即可。
+
+> **`deploy/watchdog.ps1` 是原作者遗留脚本，别直接装**。里面的路径
+> （`C:\Users\user\.openclaw\...`、Python 313-32）和端口（3585）都是他机器的，
+> 拿到本机跑会指向不存在的目录。要用就先改 `$base` / `$py` / `$port` 三个变量，
+> 并注意它会以 `--host 0.0.0.0` 启动（对外监听，与本文档默认的 `127.0.0.1` 不同）。
 
 ---
 
@@ -304,6 +352,9 @@ python tools/operamini_probe.py http://127.0.0.1:8000/
 | 页面上出现 `**` `#` 之类的符号 | 说明模型没遵守纯文本约束，去 `system_prompt` 里再强调一次 |
 | 真机上排版错乱 | 跑一次 `operamini_probe.py`，按提示修 CSS |
 | 端口被占用 | 换端口：`python src/app.py --port 8080` |
+| 关掉窗口后服务就没了 | 那是前台启动。改用 `start-service.bat`，或 `run_service.py --detach` |
+| 提示「已在监听，先停掉它再启动」 | 已有实例在跑。`python tools/run_service.py --stop`，或按 `data\service.pid` 结束 |
+| 常驻模式下看不到输出 | 输出全在 `data\service.log`，不再进终端 |
 
 ---
 
@@ -312,21 +363,31 @@ python tools/operamini_probe.py http://127.0.0.1:8000/
 ```
 .
 ├─ README.md                  ← 本文件
+├─ start.bat                  一键前台启动（先清同端口旧进程，再起服务）
+├─ start-service.bat          一键后台常驻启动（关掉窗口也不掉）
+├─ tunnel.bat                 Cloudflare Quick Tunnel 公网隧道（免账号免域名）
 ├─ src\
 │  ├─ app.py                  单文件服务，全部逻辑都在这里
+│  ├─ imgproc.py              Pillow 缩图（可选依赖，缺失自动降级）
 │  ├─ templates\              auth.html / chat.html / key.html / sessions.html（{{占位符}} 替换）
 │  └─ static\style.css        样式源文件，运行时内联进 HTML
 ├─ tools\
+│  ├─ run_service.py          后台常驻运行 / 停止（脱离窗口）
 │  ├─ selftest.py             端到端自测（可当 CI 门禁）
 │  ├─ operamini_probe.py      兼容性审计
-│  └─ quick_tunnel.py         备选公网方案：Cloudflare 免账号临时隧道
-├─ docs\                      设计与接口说明
+│  ├─ quick_tunnel.py         备选公网方案：Cloudflare 免账号临时隧道
+│  ├─ build_package.py        打发布包（自动排除 data/、扫凭据）
+│  └─ session_cleanup.py      清理会话文件
+├─ tests\test_features.py     离线单测（不联网、不花钱）
+├─ docs\                      设计与变更记录
 ├─ deploy\
-│  ├─ start.bat               Windows 双击启动（GBK 编码，改存成 UTF-8 会乱码）
+│  ├─ start.bat               Windows 前台调试启动（GBK 编码，改存成 UTF-8 会乱码）
 │  ├─ start.sh                Linux 启动
 │  ├─ nokiaweb.service        systemd 单元模板
-│  └─ frpc.toml.example       frp 客户端配置示例
-└─ data\                      运行时生成：config.json（含 Key，别外传）、chat/*.jsonl（会话）
+│  ├─ frpc.toml.example       frp 客户端配置示例
+│  └─ watchdog.ps1            原作者遗留看门狗（路径/端口写死，用前必改）
+└─ data\                      运行时生成：config.json（含 Key，别外传）、chat/*.jsonl（会话）、
+                              images\（配图缓存）、service.log、service.pid
 ```
 
 ---
@@ -344,6 +405,6 @@ python tools/operamini_probe.py http://127.0.0.1:8000/
 5. 模型返回的 Markdown **必须在服务端转纯文本**，代理端不渲染。
 6. 交互一律走**纯表单 POST + 整页刷新（PRG）**，不用 XHR 局部更新。
 7. 会话 jsonl 一律**只追加、不重写**；会话名 = 首条消息前 3 个字符，文件名 = `MD5 + 创建时间戳`。
-   Cookie 只放小东西（会话指针 / 口令标记 / 搜索源），单条上限仍 **4KB**。
+   Cookie 只放小东西（会话指针 / 口令标记 / 搜索源 / 配图开关），单条上限仍 **4KB**。
 
 改完记得跑 `selftest.py` 与 `operamini_probe.py`。
