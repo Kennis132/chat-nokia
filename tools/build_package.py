@@ -64,6 +64,7 @@ CONFIG_EXAMPLE = {
     "vision_api_key": "",
     "vision_timeout": 15,
     "vision_max_image_px": 448,
+    "vision_bridge": False,
     "image_qc": True,
     "image_qc_pool": 3,
     "image_qc_rounds": 2,

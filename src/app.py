@@ -158,16 +158,17 @@ DEFAULT_CONFIG = {
     # 会话存服务端 data/chat/*.jsonl（每个会话一个文件，完整上下文，只追加不重写）；
     # 无相关配置项，详见 README 第四节。
     "proxy": "",          # 留空 = 强制直连；需要代理时填 http://127.0.0.1:7890
-    # 识图模型（GLM-4.6V-Flash，智谱免费）：负责两件事——
-    # 1) 用户贴图：先让识图模型出文字描述，描述代替图片块进对话上下文；
-    # 2) 配图质检：搜到的候选图先问「是否符合用户描述」，符合才贴（见 image_qc）。
-    # vision_api_key 留空 = 不启用识图，两类操作退回原行为
-    # （贴图走主模型原生多模态；配图不做质检，搜到什么贴什么）。
+    # 识图模型（默认 glm-4.6v-flash，智谱免费；换别家 OpenAI 兼容视觉模型只需改
+    # vision_api_url / vision_model / vision_api_key 三个字段）。负责配图质检；
+    # 贴图识图桥（vision_bridge 开）也用它。默认关桥 = 贴图直接走主模型原生多模态。
+    # vision_api_key 留空 = 不启用识图（贴图走原生多模态，配图不质检）。
     "vision_api_url": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
     "vision_model": "glm-4.6v-flash",
     "vision_api_key": "",
     "vision_timeout": 15,        # 单次识图调用超时（秒）
     "vision_max_image_px": 448,  # 送去识图前先缩到这个宽度（省流量、省时间）
+    "vision_bridge": False,      # 贴图识图桥开关：True = 贴图先转文字描述再进上下文；
+                                 # False（默认）= 贴图以 image 块直接给主模型
     "image_qc": True,            # 配图质检开关（需要 vision_api_key）
     "image_qc_pool": 3,          # 质检模式候选池 = 最多张数 × 此倍数
     "image_qc_rounds": 2,        # 最多搜几轮：一轮全不合格才触发重搜
@@ -2864,11 +2865,13 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         self._redirect("/?err=image")
                         return
-                # 识图桥：贴图先让识图模型转成文字描述，描述替代 image 块进上下文
-                # （页面照常显示原图，模型看到的是描述；历史回放也更省 token）。
-                # 没配识图或描述失败 → 退回原 image 块（主模型原生多模态）。
+                # 识图桥（vision_bridge 开时）：贴图先让识图模型转成文字描述，
+                # 描述替代 image 块进上下文（页面照常显示原图，历史回放省 token）。
+                # 默认关桥 = 贴图以 image 块直接给主模型（DeepSeek 原生多模态）；
+                # 桥开着但没配识图或描述失败 → 同样退回原 image 块。
                 image_desc = ""
-                if image_url and ident and vision_ready(cfg):
+                if image_url and ident and cfg.get("vision_bridge") \
+                        and vision_ready(cfg):
                     raw = _download_image(image_url, cfg,
                                           float(cfg.get("vision_timeout") or 15),
                                           referer_of(image_url))
@@ -3016,7 +3019,8 @@ def main() -> int:
     print("  配图： %s" % img_desc)
     if vision_ready(cfg):
         qc = "质检开（不合格重搜）" if cfg.get("image_qc", True) else "质检关"
-        print("  识图： %s / %s" % (cfg.get("vision_model"), qc))
+        bridge = "贴图走桥" if cfg.get("vision_bridge") else "贴图走主模型多模态"
+        print("  识图： %s / %s / %s" % (cfg.get("vision_model"), bridge, qc))
     else:
         print("  识图： 未配置（贴图走主模型多模态，配图不质检）")
     # 文字提问补图走哪条链路——出图不对时先看这一行

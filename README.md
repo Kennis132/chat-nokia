@@ -102,10 +102,11 @@ NokiaWeb 服务已启动
 | `image_thumb_px` | `220` | 缩略图宽度，对齐页面 `<img width="220">` |
 | `image_fetch_timeout` | `5` | 下载原图的超时（秒），失败退回 302 原图 |
 | `vision_api_url` | 智谱 `paas/v4` | 识图模型 API 地址（OpenAI 兼容） |
-| `vision_model` | `glm-4.6v-flash` | 识图模型；负责贴图转文字描述与配图质检 |
+| `vision_model` | `glm-4.6v-flash` | 识图模型；负责配图质检，开 `vision_bridge` 时也负责贴图转描述 |
 | `vision_api_key` | `""` | 识图模型 Key；留空 = 不启用识图（发布包里必须为空，首次部署手填） |
 | `vision_timeout` | `15` | 单次识图调用超时（秒） |
 | `vision_max_image_px` | `448` | 送去识图前先缩到这个宽度 |
+| `vision_bridge` | `false` | 贴图识图桥开关：true = 贴图先由识图模型转文字描述再进上下文；false（默认）= 贴图直接给主模型原生识图 |
 | `image_qc` | `true` | 配图质检开关（需要识图 Key） |
 | `image_qc_pool` | `3` | 质检模式候选池 = 最多张数 × 此倍数 |
 | `image_qc_rounds` | `2` | 最多搜几轮：一轮全不合格才触发重搜 |
@@ -122,19 +123,21 @@ NokiaWeb 服务已启动
 Opera Mini 4.4 没有文件上传，所以「贴图」是**图片链接**，不是从手机相册选图。
 
 - 对话页的「图片链接」填 `http/https` 地址；只贴图不写字时，自动用「描述这张图片。」作为提问。
-- **识图桥（配了 `vision_api_key` 时启用）**：服务端先把图（缩到 `vision_max_image_px`）
-  交给识图模型（`vision_model`，默认智谱 `glm-4.6v-flash`，免费）出一段文字描述，
-  描述以 `[用户贴的图片内容] …` 拼进发给主模型的上下文——**页面上仍显示原图**，
-  模型读到的是描述；描述只存记录的 `image_desc` 字段，页面上不会重复显示。
-  识图调用失败（限流/超时）会自动**退回原生多模态**（直接给 `deepseek-flash` 发 image 块），不影响回答。
-- 没配识图 Key 时维持原行为：直接构造 Anthropic `image` 块，靠主模型自己的多模态能力识图。
+- **默认：主模型原生识图**——贴图直接构造 Anthropic `image` 块，由 `deepseek-flash`
+  自己的多模态能力看图，不额外调用识图模型。
+- **识图桥（可选，`vision_bridge: true` 开启）**：服务端先把图（缩到 `vision_max_image_px`）
+  交给识图模型（`vision_model`，默认智谱 `glm-4.6v-flash`，免费，改
+  `vision_api_url`/`vision_model`/`vision_api_key` 三个字段即可换成别家 OpenAI 兼容视觉模型）
+  出一段文字描述，描述以 `[用户贴的图片内容] …` 拼进发给主模型的上下文——
+  **页面上仍显示原图**；描述只存记录的 `image_desc` 字段，页面上不会重复显示。
+  桥开着但识图失败（限流/超时）会自动**退回原生多模态**，不影响回答。
 - 官方来源下，图片 + 提问还会触发官方**以图搜图**；tavily/exa 下只做识图。
 - 页面通过 `/i/<16位ID>` 显示：服务端缩到 220px 再下发，`?full=1` 才是原图的 302。
 - 链接上限 2048 字符；JPEG/PNG/GIF/WebP；原图防盗链或已失效时页面可能显示不出来。
 
 ### 配图质检（识图模型把关）
 
-配了识图 Key 且 `image_qc` 开启时，**文字提问补图**多一道质检：
+配了识图 Key 且 `image_qc` 开启时，**文字提问补图**多一道质检（质检与 `vision_bridge` 无关，开关独立，始终用上面可切换的识图模型）：
 
 1. 先按老流程搜出一大池候选（最多张数 × `image_qc_pool`，og 与 Bing 候选合并去重）；
 2. 按相关度顺序逐张问识图模型「这张是否符合用户描述」，

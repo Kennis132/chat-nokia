@@ -934,6 +934,19 @@ class FeatureTests(unittest.TestCase):
         self.assertTrue(any(v.startswith("VKEY") for v in vals),
                         "collect_local_secrets 必须能收集 vision_api_key")
 
+    def test_vision_bridge_defaults_off(self):
+        """识图桥默认必须关：贴图走主模型原生多模态（DeepSeek）。
+
+        桥只在 vision_bridge=True 且配了识图 Key 时才接管贴图；
+        示例配置同样必须默认 false，保证首次部署行为与预期一致。
+        """
+        self.assertIs(app.DEFAULT_CONFIG.get("vision_bridge"), False)
+        spec = importlib.util.spec_from_file_location(
+            "bp", Path(__file__).resolve().parent.parent / "tools" / "build_package.py")
+        bp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bp)
+        self.assertIs(bp.CONFIG_EXAMPLE.get("vision_bridge"), False)
+
 
 if __name__ == "__main__":
     unittest.main()
