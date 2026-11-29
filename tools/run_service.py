@@ -10,9 +10,10 @@
     python tools/run_service.py                  # 前台跑，输出同时进日志和屏幕
     python tools/run_service.py --detach         # 后台常驻，本命令立刻返回
 
-`--detach` 用 DETACHED_PROCESS 拉起子进程（纯标准库，不用 WMI、不用管理员
-权限）。子进程没有控制台，父进程退出也不会带走它；输出靠进程内 dup2 落到
-data/service.log —— 因为 DETACHED 进程拿不到 shell 的 `>>` 重定向。
+`--detach` 先用 WMI 创建进程（父级变成 WmiPrvSE.exe，彻底脱离调用者的
+进程树；WMI 失败才退回 DETACHED_PROCESS，但那种方式在本机实测会随
+发起命令一起退出）。子进程没有控制台，输出靠进程内 dup2 落到
+data/service.log —— 因为脱离后的进程拿不到 shell 的 `>>` 重定向。
 
 停服务：`python tools/run_service.py --stop`，或直接按 PID 结束（日志末尾和
 data/service.pid 都记了 PID）。
@@ -130,22 +131,77 @@ def _terminate(pid: int) -> bool:
     return True
 
 
-def _spawn_detached(argv: list) -> int:
-    """拉起一个没有控制台的子进程，立刻返回它的 PID。"""
+def _ps_quote(text: str) -> str:
+    """给 PowerShell 单引号字符串转义。"""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _cmd_quote(part: str) -> str:
+    """给 WMI Win32_Process.Create 的命令行参数加引号。"""
+    part = str(part)
+    if part and not any(ch in part for ch in ' \t"'):
+        return part
+    return '"' + part.replace('"', '\\"') + '"'
+
+
+def _spawn_wmi(argv: list) -> int:
+    """用 WMI 创建进程：父进程变成 WmiPrvSE.exe，彻底脱离调用者的进程树。
+
+    为什么不能只靠 DETACHED_PROCESS：实测在这台机器上，Popen 拉起的子进程
+    会在发起命令结束的那一刻被一起带走（2026-11-29 服务掉线、手机 502，
+    根因就是它）。WMI 创建的进程没有这个问题——quick_tunnel / news-nokia
+    均已验证。返回子 PID（0 = 创建失败）。
+    """
+    if os.name != "nt":
+        return 0
+    cmd = [sys.executable, str(pathlib.Path(__file__).resolve())] + argv
+    line = " ".join(_cmd_quote(part) for part in cmd)
+    script = ("$p = ([wmiclass]'Win32_Process').Create(%s, %s); "
+              "if ($p.ReturnValue -ne 0) { exit 1 }; "
+              "Write-Output $p.ProcessId"
+              % (_ps_quote(line), _ps_quote(str(ROOT))))
+    try:
+        done = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=40, cwd=str(ROOT),
+        )
+        if done.returncode != 0:
+            return 0
+        return int(done.stdout.strip().splitlines()[-1] or 0)
+    except (OSError, ValueError, subprocess.TimeoutExpired, IndexError):
+        return 0
+
+
+def _spawn_popen(argv: list) -> int:
+    """退路：DETACHED_PROCESS 直接拉起。在这台机器上可能随命令结束被带走。"""
     flags = 0
     if os.name == "nt":
         # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         flags = 0x00000008 | 0x00000200
-    proc = subprocess.Popen(
-        [sys.executable, str(pathlib.Path(__file__).resolve())] + argv,
-        cwd=str(ROOT),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=flags,
-        close_fds=True,
-    )
-    return proc.pid
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(pathlib.Path(__file__).resolve())] + argv,
+            cwd=str(ROOT),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+        return proc.pid
+    except OSError:
+        return 0
+
+
+def _spawn_detached(argv: list) -> int:
+    pid = _spawn_wmi(argv)
+    if pid:
+        return pid
+    child = _spawn_popen(argv)
+    if child:
+        print("      [提示] WMI 创建失败，退回 DETACHED_PROCESS"
+              "（进程可能随本命令结束被带走）。")
+    return child
 
 
 def main() -> int:
