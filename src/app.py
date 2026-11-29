@@ -170,10 +170,11 @@ DEFAULT_CONFIG = {
     "vision_max_image_px": 448,  # 送去识图前先缩到这个宽度（省流量、省时间）
     "vision_bridge": False,      # 贴图识图桥开关：True = 贴图先转文字描述再进上下文；
                                  # False（默认）= 贴图以 image 块直接给主模型
-    "image_qc": True,            # 配图质检开关（QC 判定模型见 qc_backend）
+    "image_qc": True,            # 配图质检开关（打分制，判定模型见 qc_backend）
     "image_qc_pool": 3,          # 质检模式候选池 = 最多张数 × 此倍数
-    "image_qc_rounds": 2,        # 最多搜几轮：一轮全不合格才触发重搜
+    "image_qc_rounds": 2,        # 最多搜几轮：最高分不达标才触发重搜
     "image_qc_timeout": 12,      # 质检 + 重搜的总预算（秒），超了就交现有结果
+    "image_qc_min_score": 6,     # 打分制质检：最高分低于此值视为全部不合格
     "qc_backend": "deepseek",    # 质检判定模型：deepseek = 主模型原生多模态
                                  # （已付费、稳定、无免费档限流问题，默认）；
                                  # vision = 上面的识图模型（免费但限流重，易 429）
@@ -1927,12 +1928,23 @@ def vision_describe_image(cfg: dict, data: bytes) -> str:
     return _vision_post(cfg, _VISION_DESC_PROMPT, data, 300)
 
 
-_VISION_QC_PROMPT = ("判断这张图片的**画面主体**是否符合描述：「%s」。\n"
+_VISION_QC_PROMPT = ("给这张图片的**画面主体**与描述「%s」的符合程度打一个 0~10 的整数分。\n"
                      "画面主体必须是描述所指的人物/物体/场景本身"
-                     "（立绘、插画、绘画、照片、游戏截图等）。\n"
+                     "（立绘、插画、绘画、照片、游戏截图等）：完全符合打 8~10 分，"
+                     "主体相关但有明显出入打 4~7 分，基本无关打 0~3 分。\n"
                      "资料表格、技能/数值表、攻略图、装备数据图、纯文字图、"
-                     "聊天记录截图、以表格图标为主的拼贴图，一律 NO。\n"
-                     "只回答 YES 或 NO，不要任何其他文字。")
+                     "聊天记录截图、以表格图标为主的拼贴图，一律打 0 分。\n"
+                     "只输出一个整数分数，不要任何其他文字。")
+
+_SCORE_RE = re.compile(r"(?<!\d)(10|[0-9])(?!\d)")
+
+
+def _parse_qc_score(text: str):
+    """从质检回答里解析 0~10 整数分；解析不出返回 None（视为未判定）。"""
+    m = _SCORE_RE.search(str(text or "").strip())
+    if not m:
+        return None
+    return int(m.group(1))
 
 
 def qc_available(cfg: dict) -> bool:
@@ -1981,14 +1993,13 @@ def _deepseek_qc_check(cfg: dict, data: bytes, query: str) -> str:
     return text
 
 
-def vision_check_image(cfg: dict, data: bytes, query: str) -> bool | None:
-    """配图质检：这张候选图是否符合用户的描述。
+def vision_score_image(cfg: dict, data: bytes, query: str) -> int | None:
+    """配图质检（打分制）：给这张候选图与描述的符合程度打 0~10 分。
 
     判定模型由 qc_backend 选：deepseek（默认，主模型原生多模态）/
     vision（识图模型，免费但限流重）。
-    返回 True=合格（明确 YES）/ False=不合格（明确 NO）/
-    None=未能判定（调用失败、超时、空回答）。
-    未能判定按不合格处理（宁缺毋滥），且调用方不得把 None 写进缓存
+    返回整数分；None=未能判定（调用失败、超时、回答解析不出分数）。
+    未能判定按丢弃处理（宁缺毋滥），且调用方不得把 None 写进缓存
     （「没验证」不等于「合格」）。
     """
     try:
@@ -1999,12 +2010,11 @@ def vision_check_image(cfg: dict, data: bytes, query: str) -> bool | None:
     except Exception as exc:                    # noqa: BLE001
         print("[识图] 质检调用失败，本张丢弃：%s" % str(exc)[:70], flush=True)
         return None
-    t = text.strip().upper()
-    if t.startswith("YES"):
-        return True
-    if not t:
-        return None                             # 空回答 ≠ 合格 ≠ 不合格，按未判定
-    return False
+    score = _parse_qc_score(text)
+    if score is None:
+        print("[识图] 质检回答解析不出分数，本张丢弃：%r" % text.strip()[:30],
+              flush=True)
+    return score
 
 
 # 质检结果缓存：同一 URL 半小时内不重复问识图模型（免费档限流严，问一次很贵）
@@ -2021,9 +2031,9 @@ def _vision_qc_cached(url: str):
     return None
 
 
-def _vision_qc_remember(url: str, good: bool) -> None:
+def _vision_qc_remember(url: str, score: int) -> None:
     with _VISION_QC_LOCK:
-        _VISION_QC_CACHE[url] = (time.time(), good)
+        _VISION_QC_CACHE[url] = (time.time(), int(score))
         if len(_VISION_QC_CACHE) > 500:
             for old in sorted(_VISION_QC_CACHE.items(), key=lambda kv: kv[1][0])[:250]:
                 _VISION_QC_CACHE.pop(old[0], None)
@@ -2031,67 +2041,97 @@ def _vision_qc_remember(url: str, good: bool) -> None:
 
 def _vision_qc_filter(cfg: dict, items: list, query: str, deadline: float,
                       want: int = 2) -> list:
-    """配图质检：候选图问识图模型「是否符合描述」，凑够 want 张合格就停。
+    """配图质检（打分制）：候选图逐张让判定模型打 0~10 分，**只贴分数最高的图**。
 
-    免费档限流严（实测单次 4~10 秒、常 429），所以：
-    - 不并发问全部候选，而是按候选顺序逐个判定（前面的本来就更相关），
-      凑够 want 张立刻收工；同一 URL 的判定结果缓存半小时（只缓存明确的
-      YES/NO，未判定不缓存）。
-    - 整段受 deadline 约束：预算烧完就交已有合格图（0 张就返回空）。
-    - **宁可没图，不贴错图**：单张判定失败/超时/空回答一律丢弃该张，
-      不放行——2026-11-29 实测放行策略把九游攻略数据表当「爱丽丝」贴了出去。
+    - 打分不是判决：预算内尽量多判几张（并行 2 路），全部判完后比分数。
+      同一 URL 的分数缓存半小时（只缓存解析出的分数，未判定不缓存）。
+    - 出线规则：取最高分，达到 image_qc_min_score 的才贴；最高分并列的
+      都贴（不超过 want 张）。最高分不达标 → 返回空，触发上层重搜下一轮。
+    - 整段受 deadline 约束；**宁可没图，不贴错图**：单张判定失败/超时/
+      回答解析不出一律丢弃，不放行——2026-11-29 实测放行策略把九游攻略
+      数据表当「爱丽丝」贴了出去。
+    - 兜底：一张都没拿到判定（后端挂 / 预算耗尽）→ 未验证直贴前 want 张，
+      配图功能不能因为判定服务挂掉而整体消失。
     """
     if not items:
         return []
     started = time.time()
-    ok: list = []
-    judged = 0                                  # 拿到明确 YES/NO 的张数
+    try:
+        min_score = int(cfg.get("image_qc_min_score") or 6)
+    except (TypeError, ValueError):
+        min_score = 6
+    scored: list = []                           # [(item, score)] 已判定的
+    judged = 0                                  # 拿到明确分数的张数
     attempted = 0                               # 实际送去判定的张数
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    futures: list = []                          # [(fut, item)]
     try:
         for it in items:
-            if len(ok) >= want or time.time() >= deadline:
+            if time.time() >= deadline:
                 break
             cached = _vision_qc_cached(it["url"])
             if cached is not None:
-                good = cached
+                scored.append((it, int(cached)))
                 judged += 1
-            else:
-                data = it.get("data")
-                if not data:
-                    data = _download_image(it["url"], cfg, 8.0,
-                                           referer_of(it["url"]))
-                    if data:
-                        it = dict(it, data=data)
-                if not data:
-                    continue
-                attempted += 1
-                # 单张判定等待有上限（免费档 429 退避链最坏 30 秒），
-                # 不能让它拖死 /send；超时按未判定算（丢弃，不缓存）
-                fut = pool.submit(vision_check_image, cfg, data, query)
+                continue
+            data = it.get("data")
+            if not data:
+                data = _download_image(it["url"], cfg, 8.0,
+                                       referer_of(it["url"]))
+                if data:
+                    it = dict(it, data=data)
+            if not data:
+                continue
+            attempted += 1
+            futures.append((pool.submit(vision_score_image, cfg, data, query), it))
+        # 并行收分：打分线程与主循环的下载同时跑；预算烧完也要把**已经算完**的
+        # 分数捡回来（实测下载串行吃光预算时，直接 break 会把算完的分数全扔掉，
+        # 变成 0/6 有判定 → 兜底直贴未验证的图）。没算完的按未判定丢弃。
+        pending = futures
+        while pending:
+            left = deadline - time.time()
+            wait_s = max(0.05, min(left, 10.0)) if left > 0 else 0.05
+            done, _ = concurrent.futures.wait(
+                [f for f, _ in pending], timeout=wait_s,
+                return_when=concurrent.futures.FIRST_COMPLETED)
+            got = [(f, it) for f, it in pending if f in done]
+            for fut, it in got:
                 try:
-                    good = fut.result(timeout=max(1.0, min(8.0,
-                                                      deadline - time.time())))
-                except Exception:               # noqa: BLE001 超时/异常 = 未判定
-                    good = None
-                if good is not None:
+                    score = fut.result(timeout=0)
+                except Exception:               # noqa: BLE001 异常 = 未判定
+                    score = None
+                if score is not None:
                     judged += 1
-                    _vision_qc_remember(it["url"], bool(good))
-            if good is True:
-                ok.append(it)
+                    _vision_qc_remember(it["url"], score)
+                    scored.append((it, score))
+            pending = [(f, it) for f, it in pending if f not in done]
+            if not pending or (left <= 0 and not got):
+                break                           # 预算烧完且没有新完成的 → 放弃剩余
+        ok: list = []
+        top = None
+        if scored:
+            top = max(s for _, s in scored)
+            if top >= min_score:
+                ok = [it for it, s in scored if s == top][:want]
         if (not ok and items and not judged
                 and (attempted or time.time() >= deadline)):
-            # 一张都没拿到明确判定，且要么真的问过（后端挂）、要么预算被搜索
-            # 阶段烧光：直贴前 N 张——配图功能不能因为判定服务挂掉或超时而
-            # 整体消失（2026-11-29 下午 GLM 429 全天导致 0 图）。
-            # 注意「候选没有字节（下载失败）」不算：那只是没得判，不该把
-            # 没验证的图硬贴出去。候选顺序 = 检索相关度。
+            # 一张都没拿到判定，且要么真的问过（后端挂）、要么预算被搜索
+            # 阶段烧光：直贴前 N 张——注意「候选没有字节（下载失败）」不算，
+            # 那只是没得判，不该把没验证的图硬贴出去。候选顺序 = 检索相关度。
             ok = items[:want]
+            top = None
             print("[配图] 判定后端不可用或预算耗尽（0/%d 张有判定），未验证直贴 %d 张"
                   % (len(items), len(ok)), flush=True)
-        print("[配图] 质检：%d 张候选，%d 张合格「%s」（%.1fs）"
-              % (len(items), len(ok), query[:20], time.time() - started),
-              flush=True)
+        if scored:
+            detail = " ".join("%s=%d" % (it["url"].rsplit("/", 1)[-1][:24], s)
+                              for it, s in scored)
+            print("[配图] 打分质检：%d 张候选判定 %d 张，最高 %s（阈值 %d）→ 贴 %d 张"
+                  "「%s」（%.1fs）%s"
+                  % (len(items), len(scored),
+                     ("%d 分" % top) if top is not None else "无", min_score,
+                     len(ok), query[:20], time.time() - started,
+                     ("[" + detail + "]") if detail else ""),
+                  flush=True)
         return ok
     finally:
         pool.shutdown(wait=False)
@@ -3307,7 +3347,7 @@ def main() -> int:
         img_desc = "开但未装 Pillow，只能直跳原图（可能显示为色块）"
     print("  配图： %s" % img_desc)
     if vision_ready(cfg):
-        qc = "质检开（不合格重搜）" if cfg.get("image_qc", True) else "质检关"
+        qc = "打分质检开（只贴最高分）" if cfg.get("image_qc", True) else "质检关"
         bridge = ("贴图默认走桥（页面可切）" if cfg.get("vision_bridge")
                   else "贴图默认走主模型多模态（页面可切桥）")
         print("  识图： %s / %s / %s" % (cfg.get("vision_model"), bridge, qc))

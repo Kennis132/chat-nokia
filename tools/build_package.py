@@ -69,6 +69,7 @@ CONFIG_EXAMPLE = {
     "image_qc_pool": 3,
     "image_qc_rounds": 2,
     "image_qc_timeout": 12,
+    "image_qc_min_score": 6,
     "qc_backend": "deepseek",
     "image_search": "bing",
     "image_search_max": 2,
