@@ -351,7 +351,8 @@ class FeatureTests(unittest.TestCase):
         cfg = base_cfg("deepseek")
         note = app.image_notice(2)
         self.assertIn("2 张", note)
-        self.assertIn("绝不要声称自己不能发图", note)
+        self.assertIn("搜索结果无关", note)
+        self.assertIn("图在下面", note)
         self.assertEqual(app.image_notice(0), "")
         self.assertEqual(app.image_notice(-1), "")
 
@@ -367,7 +368,8 @@ class FeatureTests(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(reply, "图在下面")
         self.assertIn(cfg["system_prompt"], seen["system"])
-        self.assertIn("末尾会自动附上 2 张", seen["system"])
+        self.assertIn("另行", seen["system"])
+        self.assertIn("附在这条回答的末尾", seen["system"])
 
     def test_search_supplementary_respects_switch(self):
         """贴了图不补搜；没命中触发词不搜；命中且没贴图才搜。"""
@@ -470,11 +472,77 @@ class FeatureTests(unittest.TestCase):
         self.assertFalse(app.wants_images(cfg, "帮我看看世界地图"))
         self.assertFalse(app.wants_images(cfg, "推荐几本图书"))
 
-    def test_wants_images_config_override(self):
+    def test_wants_images_config_union(self):
+        """配置词表是**追加**不是覆盖：内置词表仍然生效。
+
+        曾经它覆盖内置表，导致新增的「重找」「立绘」在用户配置存在时全部失效。
+        """
         cfg = base_cfg("deepseek")
         cfg["image_search_keywords"] = ["猫"]
-        self.assertTrue(app.wants_images(cfg, "来点猫"))
-        self.assertFalse(app.wants_images(cfg, "发几张壁纸"))
+        self.assertTrue(app.wants_images(cfg, "来点猫"))       # 配置里的词
+        self.assertTrue(app.wants_images(cfg, "发几张壁纸"))   # 内置词仍生效
+
+    def test_wants_images_negation_wins(self):
+        """「别贴图」不能被当成要贴图——曾经越说别贴，贴得越起劲。"""
+        cfg = base_cfg("deepseek")
+        for text in ("别贴图", "不是别乱贴图", "不用配图了", "别给我找图", "停止搜图"):
+            self.assertFalse(app.wants_images(cfg, text), text)
+
+    def test_wants_images_compound_forms(self):
+        """「宣传图」「泳装图」这类构词要算；地图/图书/流程图不算。"""
+        cfg = base_cfg("deepseek")
+        for text in ("给我一张星塔旅人C108官方宣传图", "贴一张魔王新绘泳装图",
+                     "来张风景图", "要立绘"):
+            self.assertTrue(app.wants_images(cfg, text), text)
+        for text in ("中国地图怎么画", "图书馆在哪", "画个流程图", "这是示意图"):
+            self.assertFalse(app.wants_images(cfg, text), text)
+
+    def test_image_query_history_fallback(self):
+        """延续性指令没有实体时回退到上一轮实体；都没有就返回空，不搜垃圾。
+
+        实测搜「重新」回来的是吉他价格图，用户当场说「这他妈的是小丑」。
+        """
+        cfg = base_cfg("deepseek")
+        hist = [{"role": "user", "content": [
+            {"type": "text", "text": "给一张魔王新绘泳装图，贴在回复里"}]}]
+        self.assertEqual(app.image_query(cfg, "重新找图", hist), "魔王新绘泳装图")
+        self.assertEqual(app.image_query(cfg, "换一个地方搜，能贴图就行", hist),
+                         "魔王新绘泳装图")
+        self.assertEqual(app.image_query(cfg, "重新找图"), "")
+        self.assertEqual(app.image_query(cfg, "给我找一些猫的照片"), "猫")
+
+    def test_system_prefix_precedes_persona(self):
+        """能力声明必须拼在人设**之前**：放末尾压不过人设里的「此路不通」。"""
+        cfg = base_cfg("deepseek")
+        seen = {}
+
+        def fake_post(cfg_, payload):
+            seen["system"] = payload.get("system")
+            return [{"type": "text", "text": "好"}], None
+
+        with mock.patch.object(app, "post_messages", side_effect=fake_post):
+            app.call_official(cfg, [{"role": "user", "content": "hi"}], False,
+                              system_prefix=app.channel_capability())
+        self.assertTrue(seen["system"].startswith("【通道能力·事实】"))
+        self.assertIn(cfg["system_prompt"], seen["system"])
+
+    def test_official_retries_empty_reply(self):
+        """接口偶发返回空内容时重试一次，而不是把「空内容」直接丢给用户。"""
+        cfg = base_cfg("deepseek")
+        calls = []
+
+        def fake_post(cfg_, payload):
+            calls.append(1)
+            if len(calls) == 1:
+                return [], None
+            return [{"type": "text", "text": "第二次有了"}], None
+
+        with mock.patch.object(app, "post_messages", side_effect=fake_post):
+            reply, err, _ = app.call_official(
+                cfg, [{"role": "user", "content": "hi"}], False)
+        self.assertIsNone(err)
+        self.assertEqual(reply, "第二次有了")
+        self.assertEqual(len(calls), 2)
 
     def _mock_bing(self, page: str):
         """把 build_opener 换成返回固定 HTML 的假 opener。"""

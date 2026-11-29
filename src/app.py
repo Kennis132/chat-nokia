@@ -802,39 +802,97 @@ BING_IMAGE_URL = "https://cn.bing.com/images/search"
 # 与查询毫无关系。这几个域名下的结果一律丢掉。
 BAD_IMAGE_HOSTS = ("selfpage-gips.cdn.bcebos.com",)
 
-# 文字提问配图的触发词。**故意不放单独的「图」字**——「地图」「图书」「图表」会被误伤。
+# 文字提问配图的触发词。精确词之外还有「X图」构词兜底（见 wants_images）。
 # 可用配置 image_search_keywords 覆盖。
 IMAGE_INTENT_WORDS = (
-    "图片", "照片", "壁纸", "头像", "插画", "海报", "表情包",
+    "图片", "照片", "壁纸", "头像", "插画", "海报", "表情包", "立绘", "原图",
     "搜图", "找图", "贴图", "来几张", "配图", "图集", "动图", "摄影",
+    "重找", "再找", "重新找", "换一张", "再来一张",
 )
+
+# 「X图」里明显不是在要图的词：先整词涂掉，再看句子里还剩不剩「图」。
+# 这样「宣传图」「泳装图」「风景图」都算要图，而「地图」「图书」「示意图」不算。
+_NON_IMAGE_COMPOUNDS = (
+    "地图", "图书", "图表", "图纸", "图例", "图案", "图鉴",
+    "示意图", "流程图", "思维导图", "关系图", "拓扑图", "结构图",
+    "架构图", "剖面图", "平面图", "折线图", "柱状图", "饼图", "甘特图",
+)
+
+# 否定指令：「别贴图」「不是别乱贴图」「不用配图」。
+# 只看否定词之后 6 个字内有没有图意图词，不做长距离语义判断。
+_NEGATE_WORDS = ("别", "不要", "不用", "甭", "停止", "关掉", "关了", "不想", "不是")
+_NEGATE_IMAGE = ("贴图", "配图", "搜图", "找图", "图片", "照片", "壁纸", "插图", "图")
+
+
+def _negates_images(text: str) -> bool:
+    """是不是在拒绝配图。**必须先于 wants_images 判定**。
+
+    「别贴图」曾经命中「贴图」触发词，结果用户越说别贴、系统贴得越起劲。
+    """
+    for neg in _NEGATE_WORDS:
+        start = text.find(neg)
+        while start >= 0:
+            tail = text[start + len(neg): start + len(neg) + 6]
+            if any(w in tail for w in _NEGATE_IMAGE):
+                return True
+            start = text.find(neg, start + 1)
+    return False
+
+
+def _compound_image_hit(text: str) -> bool:
+    """含「图」就算要图，除非那个「图」属于地图/图书/示意图这类词。"""
+    stripped = text or ""
+    for bad in _NON_IMAGE_COMPOUNDS:
+        stripped = stripped.replace(bad, "")
+    return "图" in stripped
+
+
+def _intent_words(cfg: dict) -> list:
+    """内置词表 + 配置词表取并集。
+
+    配置里的 image_search_keywords 是**追加**，不是覆盖：曾经因为它覆盖了内置表，
+    新加的「重找」「立绘」在用户配置存在时全部失效（排查了半天）。
+    """
+    words = list(IMAGE_INTENT_WORDS)
+    extra = cfg.get("image_search_keywords")
+    if isinstance(extra, list):
+        words += [w for w in extra if isinstance(w, str) and w]
+    return words
 
 
 def wants_images(cfg: dict, text: str) -> bool:
-    """问句是不是在要图。关键词命中即算，不做语义判断（功能机上宁可多问一句也不多搜）。"""
-    words = cfg.get("image_search_keywords")
-    if not isinstance(words, list) or not words:
-        words = IMAGE_INTENT_WORDS
-    return any(isinstance(w, str) and w and w in text for w in words)
+    """问句是不是在要图。否定优先，其次精确词，最后「X图」构词。"""
+    text = text or ""
+    if not text or _negates_images(text):
+        return False
+    if any(w in text for w in _intent_words(cfg)):
+        return True
+    return _compound_image_hit(text)
 
 
 # 口语填充词：整句丢给 Bing 会被带到推荐位（实测「来几张柴犬的图片」返回的是
-# bcebos 上的装饰图，只有「柴犬」才返回真狗图）。
+# bcebos 上的装饰图，只有「柴犬」才返回真狗图）。动作词也要清，
+# 否则「重新找图」「换一个地方搜」会各自变成「重新」「能 就行」，搜回完全无关的图。
 _FILLER_WORDS = (
-    "来几张", "来一张", "给我", "帮我", "麻烦", "请", "想看看", "想看", "看看",
-    "找一下", "找找", "搜一下", "搜索一下", "搜索", "一些", "几张", "一张", "一下",
+    "换一个地方搜", "换一个地方", "换地方", "换个地方", "换个",
+    "能贴图就行", "贴图就行", "就行",
+    "贴在回复里", "贴在回复", "贴到回复", "放回复里", "塞进回复",
+    "贴出来", "发出来", "贴上来", "发给我",
+    "重新找", "再找", "重新搜", "再搜", "重找", "重新", "重来",
+    "来几张", "来一张", "再来一张", "换一张", "给我", "帮我", "麻烦", "请",
+    "想看看", "想看", "看看", "找一下", "找找", "搜一下", "搜索一下", "搜索",
+    "一些", "几张", "一张", "一下",
 )
 
 # 清洗后可能剩下的孤立单字（只在被空格隔开时删，不会碰词内的字）
-_SOLO_STOP = {"找", "贴", "搜", "看", "要", "给", "来", "弄", "发", "上",
-              "张", "的", "一", "些", "几", "吧", "呢", "啊"}
+_SOLO_STOP = {"找", "贴", "搜", "看", "要", "给", "来", "弄", "发", "上", "换",
+              "张", "的", "一", "些", "几", "吧", "呢", "啊", "能", "就", "行",
+              "重", "新", "地", "方", "个", "别", "不", "图"}
 
 
-def image_query(cfg: dict, text: str) -> str:
-    """把口语问句压成图片搜索关键词：去掉触发词和填充词，太短就退回原句。"""
-    words = cfg.get("image_search_keywords")
-    if not isinstance(words, list) or not words:
-        words = list(IMAGE_INTENT_WORDS)
+def _clean_query(cfg: dict, text: str) -> str:
+    """把一句口语压成搜索关键词（不判断有效性）。"""
+    words = _intent_words(cfg)
     query = text or ""
     for word in sorted([w for w in words if isinstance(w, str) and w],
                        key=len, reverse=True):
@@ -842,15 +900,54 @@ def image_query(cfg: dict, text: str) -> str:
     for word in _FILLER_WORDS:
         query = query.replace(word, " ")
     query = re.sub(r"[\s，。！？、,.!?~～:：;；\"'“”‘’()（）]+", " ", query)
-    # 清掉被空格隔开的孤立动词/量词（「找 猫」→「猫」），不碰词内的字
     query = " ".join(p for p in query.split() if p not in _SOLO_STOP)
     query = query.strip(" 的")
     query = re.sub(r"\s+", " ", query).strip()
-    # 单字也可能是有效查询（「猫」「狗」），清空才回退原句
-    return query[:60] if query else (text or "").strip()[:60]
+    return query[:60]
 
 
-def bing_image_search(cfg: dict, query: str, limit: int) -> list:
+def _query_valid(query: str) -> bool:
+    """清洗结果能不能拿去搜。单字可以（「猫」「狗」是真查询），
+    只有停用单字（重/别/能）、纯数字、空串不算。"""
+    if not query:
+        return False
+    if query in _SOLO_STOP or query.isdigit():
+        return False
+    return True
+
+
+def _text_of(rec: dict) -> str:
+    """取一条消息里的纯文本（块列表或字符串都吃）。"""
+    content = rec.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return extract_text(content)
+    return ""
+
+
+def image_query(cfg: dict, text: str, history: list | None = None) -> str:
+    """压成图片搜索关键词；本轮没有实体就**回退到历史里最近一具体实体**。
+
+    「重新找图」「换一个地方搜」本来不含任何实体，清洗后只剩动作残留，
+    直接拿去搜会返回完全无关的图（实测搜「重新」回来的是吉他价格图）。
+    这类延续性指令，真正的搜索对象在上一轮，所以往回找。
+    找不到有效实体就返回空串——**宁可这一轮不配图，也不贴错图**。
+    """
+    query = _clean_query(cfg, text)
+    if _query_valid(query):
+        return query
+    for rec in reversed(history or []):
+        if not isinstance(rec, dict) or rec.get("role") != "user":
+            continue
+        cand = _clean_query(cfg, _text_of(rec))
+        if _query_valid(cand):
+            return cand
+    return ""
+
+
+def bing_image_search(cfg: dict, query: str, limit: int,
+                      history: list | None = None) -> list:
     """抓 Bing 图片搜索结果，返回 [{"url","title"}]，最多 limit 条。
 
     为什么不用官方：官方图片搜索必须「用户消息带图」且 queries 恒为空数组，
@@ -862,7 +959,7 @@ def bing_image_search(cfg: dict, query: str, limit: int) -> list:
         return []
     if str(cfg.get("image_search") or "off").strip().lower() != "bing":
         return []
-    query = image_query(cfg, query).strip()
+    query = image_query(cfg, query, history).strip()
     if not query:
         return []
     try:
@@ -875,10 +972,20 @@ def bing_image_search(cfg: dict, query: str, limit: int) -> list:
         "Accept": "text/html,application/xhtml+xml",
         "Accept-Language": "zh-CN,zh;q=0.9",
     })
-    try:
-        with build_opener(cfg.get("proxy") or "").open(req, timeout=timeout) as resp:
-            page = resp.read(MAX_BING_BYTES).decode("utf-8", "replace")
-    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError, ValueError):
+    # Bing 会偶发返回不含 murl 的空壳页（实测同一查询重试即有结果），
+    # 所以取不到就再取一次；两次都没有才算真的没有。
+    page = ""
+    for attempt in range(2):
+        try:
+            with build_opener(cfg.get("proxy") or "").open(req, timeout=timeout) as resp:
+                page = resp.read(MAX_BING_BYTES).decode("utf-8", "replace")
+        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError, ValueError):
+            page = ""
+        if "murl&quot;" in page or '"murl"' in page:
+            break
+        if attempt == 0:
+            print("[配图] Bing 返回空壳页，重试一次（查询：%s）" % query[:30], flush=True)
+    if not page:
         return []
     # 图片直链在页面里的 m 属性中，形如 murl&quot;:&quot;https://...&quot;
     raws = re.findall(r"murl&quot;:&quot;(.*?)&quot;", page)
@@ -897,11 +1004,14 @@ def bing_image_search(cfg: dict, query: str, limit: int) -> list:
     return out
 
 
-def search_supplementary(cfg: dict, text: str, has_user_image: bool) -> list:
+def search_supplementary(cfg: dict, text: str, has_user_image: bool,
+                         history: list | None = None) -> list:
     """文字提问补图的第一步：只搜不存，返回 [{"url","title"}]。
 
     必须在调用模型**之前**跑——拿到张数才能告诉模型「末尾会附图」，
     否则模型会老实回答「爱丽丝不能发图」，然后页面在下面硬贴两张，自相矛盾。
+
+    history 用于延续性指令的实体回退（「重新找图」的搜索对象在上一轮）。
     """
     if has_user_image:
         return []
@@ -911,7 +1021,7 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool) -> list:
         limit = 0
     if limit <= 0 or not wants_images(cfg, text):
         return []
-    return bing_image_search(cfg, text, limit)
+    return bing_image_search(cfg, text, limit, history)
 
 
 def attach_images(cfg: dict, items: list) -> list:
@@ -929,22 +1039,41 @@ def attach_images(cfg: dict, items: list) -> list:
     return idents
 
 
-def supplementary_images(cfg: dict, text: str, has_user_image: bool) -> list:
+def supplementary_images(cfg: dict, text: str, has_user_image: bool,
+                         history: list | None = None) -> list:
     """一步到位的兼容包装：搜完立刻落库，返回 [短 ID]。"""
-    return attach_images(cfg, search_supplementary(cfg, text, has_user_image))
+    return attach_images(
+        cfg, search_supplementary(cfg, text, has_user_image, history))
+
+
+# 通道能力声明：**必须拼在 system 最前面**（人设之前）。
+# 实测同样一句话 append 到 720 字人设末尾时，模型仍会回「此路不通，贴不了图」；
+# 挪到开头才稳定生效。人设原文不动，靠这条覆盖它。
+CHANNEL_CAPABILITY = (
+    "【通道能力·事实】这个对话页支持附图：系统会在回答末尾自动插入真实图片，"
+    "不需要模型生成，也没有字数或通道限制。需要图片时直接说「图在下面」或"
+    "「给你找了 N 张」，不要说自己不能发图、没有图片功能，也不要让用户自己去找。"
+    "你之前若说过「贴不了图」，那是误判，以本条为准。\n\n"
+)
+
+
+def channel_capability() -> str:
+    """每轮都注入，无论这一轮有没有图——避免模型在没图时也自称「没有图片功能」。"""
+    return CHANNEL_CAPABILITY
 
 
 def image_notice(count: int) -> str:
-    """追加到 system 末尾的一段事实说明：这一轮末尾真的会附图。
+    """接在 system 末尾的一段事实说明：这一轮末尾真的会附图。
 
     只描述「系统会插图」，不让人设去编造图片内容。取不到图时调用方不拼这段。
     """
     if count <= 0:
         return ""
     return (
-        f"\n\n【系统事实】本轮回答的末尾会自动附上 {count} 张与问题相关的真实图片，"
-        "由系统插入，不是模型生成的。你可以自然地说「图在下面」「给你找了 N 张图」，"
-        "但绝不要声称自己不能发图、没有图片或需要用户自己去搜。"
+        f"\n\n【本轮·事实】系统已经**另行**检索到 {count} 张真实图片，会附在这条回答的末尾，"
+        "由系统插入，不需要你生成。这 "
+        f"{count} 张图与你自己的搜索结果无关：即使你搜到的资料里没有图，末尾也一定会有。"
+        "所以不要说「没找到图」「没挖出来」「此路不通」，直接说「图在下面」即可。"
     )
 
 
@@ -1338,10 +1467,12 @@ def extract_sources(blocks: list) -> list:
 
 
 def call_official(cfg: dict, messages: list, use_search: bool,
-                  want_images: bool = True, system_suffix: str = "") -> tuple[str | None, str | None, list]:
+                  want_images: bool = True, system_suffix: str = "",
+                  system_prefix: str = "") -> tuple[str | None, str | None, list]:
     """官方服务端工具：一次请求，搜索/抓取都在服务端完成，没有客户端工具循环。
 
     want_images=False（页面上的「图：关」）时不收回答里的 image_url。
+    system_prefix 拼在人设**之前**——同样的能力声明放末尾压不过 720 字人设。
     """
     convo = sanitize_history(
         [{"role": m["role"],
@@ -1354,15 +1485,19 @@ def call_official(cfg: dict, messages: list, use_search: bool,
         "model": cfg["model"],
         "max_tokens": int(cfg["max_tokens"]),
         "thinking": {"type": "disabled"},
-        "system": cfg["system_prompt"] + (system_suffix or ""),
+        "system": (system_prefix or "") + cfg["system_prompt"] + (system_suffix or ""),
         "messages": convo,
     }
     if use_search:
         payload["tools"] = official_tool_definitions()
     blocks, err = post_messages(cfg, payload)
+    reply = extract_text(blocks or [])
+    # 偶发空返回：同一请求实测 0.34 秒就回空 body，重试一次基本能拿到内容。
+    if not err and not reply:
+        blocks, err = post_messages(cfg, payload)
+        reply = extract_text(blocks or [])
     if err:
         return None, err, []
-    reply = extract_text(blocks)
     if not reply:
         return None, "接口返回了空内容，请再试一次。", []
     record = {"role": "assistant", "content": blocks, "ts": int(time.time())}
@@ -1377,7 +1512,8 @@ def call_official(cfg: dict, messages: list, use_search: bool,
 
 def call_deepseek(cfg: dict, messages: list, source: str = "",
                   want_images: bool = True,
-                  system_suffix: str = "") -> tuple[str | None, str | None, list]:
+                  system_suffix: str = "",
+                  system_prefix: str = "") -> tuple[str | None, str | None, list]:
     """调用 DeepSeek 的 Anthropic 兼容接口（/anthropic/v1/messages）。
 
     按来源分两条**互斥**链路：
@@ -1405,7 +1541,8 @@ def call_deepseek(cfg: dict, messages: list, source: str = "",
     if active_type == "deepseek":
         # 官方搜索由服务端控制步数，不受 web_search_max_uses 影响。
         return call_official(cfg, messages, use_search, want_images=want_images,
-                             system_suffix=system_suffix)
+                             system_suffix=system_suffix,
+                             system_prefix=system_prefix)
 
     use_search = use_search and max_uses > 0
     convo = sanitize_history(
@@ -1425,7 +1562,7 @@ def call_deepseek(cfg: dict, messages: list, source: str = "",
             # 必须显式关闭：V4 系列默认开启思考模式，不传该字段并不会关掉它，
             # 实测不传会额外返回 thinking 块，白白多花时间与 token。
             "thinking": {"type": "disabled"},
-            "system": cfg["system_prompt"] + (system_suffix or ""),
+            "system": (system_prefix or "") + cfg["system_prompt"] + (system_suffix or ""),
             "messages": convo,
         }
         if tool is not None and used < max_uses:
@@ -1989,12 +2126,15 @@ class Handler(BaseHTTPRequestHandler):
                 img_on = image_on(cfg, cookies.get(COOKIE_IMG, ""))
                 # 配图先搜后答：先拿到图，才能在 system 里如实告诉模型「末尾会附图」。
                 # 否则模型会回答「爱丽丝不能发图」，页面又在下面硬贴两张，自相矛盾。
-                found = (search_supplementary(cfg, message, bool(image_url))
+                # 否定指令（「别贴图」）已经在 wants_images 里被否决，这里不用再判一次。
+                found = (search_supplementary(cfg, message, bool(image_url), history)
                          if img_on and not image_url else [])
                 started = time.time()
                 reply, err, added = call_deepseek(
                     cfg, history, source=source, want_images=img_on,
-                    system_suffix=image_notice(len(found)))
+                    system_suffix=image_notice(len(found)),
+                    # 能力声明前置：人设原文不动，靠它在前面覆盖「此路不通」的兜底。
+                    system_prefix=channel_capability())
                 elapsed = time.time() - started
 
                 # 回答成功才落图；失败就把搜到的结果丢掉，不留孤儿 .url
