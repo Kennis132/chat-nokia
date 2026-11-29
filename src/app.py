@@ -170,10 +170,13 @@ DEFAULT_CONFIG = {
     "vision_max_image_px": 448,  # 送去识图前先缩到这个宽度（省流量、省时间）
     "vision_bridge": False,      # 贴图识图桥开关：True = 贴图先转文字描述再进上下文；
                                  # False（默认）= 贴图以 image 块直接给主模型
-    "image_qc": True,            # 配图质检开关（需要 vision_api_key）
+    "image_qc": True,            # 配图质检开关（QC 判定模型见 qc_backend）
     "image_qc_pool": 3,          # 质检模式候选池 = 最多张数 × 此倍数
     "image_qc_rounds": 2,        # 最多搜几轮：一轮全不合格才触发重搜
     "image_qc_timeout": 12,      # 质检 + 重搜的总预算（秒），超了就交现有结果
+    "qc_backend": "deepseek",    # 质检判定模型：deepseek = 主模型原生多模态
+                                 # （已付费、稳定、无免费档限流问题，默认）；
+                                 # vision = 上面的识图模型（免费但限流重，易 429）
     "system_prompt": (
         "你是一个运行在功能手机上的助手的后端。请严格遵守："
         "1) 用简体中文回答；"
@@ -939,6 +942,8 @@ _FILLER_WORDS = (
 _SOLO_STOP = {"找", "贴", "搜", "看", "要", "给", "来", "弄", "发", "上", "换",
               "张", "的", "一", "些", "几", "吧", "呢", "啊", "能", "就", "行",
               "重", "新", "地", "方", "个", "别", "不", "图"}
+# 代词/否定/语气字全集：查询清洗后整句只由这些字组成 = 没有实体，别拿去搜
+_PRONOUN_CHARS = set("你我他她它没点这那是就都也再还又很真有吗呢吧啊呗啦么啥什")
 
 
 def _clean_query(cfg: dict, text: str) -> str:
@@ -959,10 +964,14 @@ def _clean_query(cfg: dict, text: str) -> str:
 
 def _query_valid(query: str) -> bool:
     """清洗结果能不能拿去搜。单字可以（「猫」「狗」是真查询），
-    只有停用单字（重/别/能）、纯数字、空串不算。"""
+    只有停用单字（重/别/能）、纯数字、空串不算。
+    另外：整句全是代词/否定/语气字（「你没有」「那是啥」）也不算——
+    实测这种残句拿去搜完全无关（「你没有贴图」→ 搜「你没有」）。"""
     if not query:
         return False
     if query in _SOLO_STOP or query.isdigit():
+        return False
+    if all(ch in _PRONOUN_CHARS for ch in query):
         return False
     return True
 
@@ -995,6 +1004,127 @@ def image_query(cfg: dict, text: str, history: list | None = None) -> str:
         if _query_valid(cand):
             return cand
     return ""
+
+
+# —— Safebooru 动漫图源（免费、标签制；动漫角色立绘的命中率远高于 og/Bing）——
+_BOORU_TAG_CACHE: dict = {}
+_BOORU_TAG_TTL = 3600
+_BOORU_TAG_LOCK = threading.Lock()
+
+
+def _booru_tags_for_query(cfg: dict, query: str) -> str:
+    """中文图片描述 → safebooru 英文标签串；按查询缓存 1 小时。
+
+    用主模型做一次纯文本翻译（几十 token，与配图质检同一个已付费链路）。
+    翻译失败返回空串——booru 源是加分项，绝不能拖垮主链路。
+    """
+    query = (query or "").strip()
+    if not query:
+        return ""
+    now = time.time()
+    with _BOORU_TAG_LOCK:
+        hit = _BOORU_TAG_CACHE.get(query)
+        if hit and now - hit[1] < _BOORU_TAG_TTL:
+            return hit[0]
+    prompt = ("把下面的中文图片描述翻译成 safebooru 图站可用的英文标签组合。"
+              "每行一个组合，2~4 个标签、空格分隔；第一行是你最有把握的组合，"
+              "后面几行给出角色名/IP 的常见拼写变体（罗马音、英文名都试试）。"
+              "角色名用「角色名_(作品名)」格式，只输出标签行，不要任何解释。"
+              "中文描述：「%s」" % query)
+    try:
+        blocks, err = post_messages(dict(cfg, timeout=8), {
+            "model": cfg.get("model"),
+            "max_tokens": 120,
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": prompt}],
+        })
+        text = "".join(b.get("text", "") for b in blocks or []
+                       if isinstance(b, dict) and b.get("type") == "text")
+    except Exception:                           # noqa: BLE001
+        return ""
+    if err or not (text or "").strip():
+        return ""
+    # 逐行解析并验证：只保留 safebooru 标签索引里真实存在的 token
+    op = build_opener(cfg.get("proxy") or "")
+    resolved: list = []                         # [组合字符串]，已验证存在
+    seen_tokens: set = set()
+    for line in text.lower().splitlines():
+        toks = re.findall(r"[a-z0-9_]+(?:\([^)]*\))?", line.strip())
+        toks = [t.replace("（", "(").replace("）", ")") for t in toks]
+        if not toks:
+            continue
+        good = [t for t in toks
+                if t not in seen_tokens and _safebooru_tag_exists(op, t)]
+        if not good:
+            continue
+        seen_tokens.update(good)
+        resolved.append(" ".join(good))
+    if not resolved:
+        return ""
+    tags = "\n".join(resolved)
+    with _BOORU_TAG_LOCK:
+        _BOORU_TAG_CACHE[query] = (tags, now)
+    return tags
+
+
+def _safebooru_tag_exists(op, tag: str) -> bool:
+    """标签在 safebooru 的标签索引里存在且有帖子吗？失败视为存在不了。"""
+    url = ("https://safebooru.org/index.php?page=dapi&s=tag&q=index"
+           "&name=%s&limit=1" % urllib.parse.quote(tag))
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        xml = op.open(req, timeout=5).read().decode("utf-8", "replace")
+        m = re.search(r'<tag[^>]*?count="([1-9]\d*)"', xml)
+        return bool(m)
+    except Exception:                           # noqa: BLE001
+        return False
+
+
+def safebooru_candidates(cfg: dict, query: str, limit: int) -> list:
+    """safebooru 标签检索，返回 [{"url","title"}]；失败返回空列表。
+
+    精确标签组合查不到就退回第一个（IP 级）标签——角色标签可能没人建，
+    IP 级结果交给配图质检挑出真正符合描述的那张。
+    """
+    tags = _booru_tags_for_query(cfg, query)
+    if not tags:
+        return []
+    op = build_opener(cfg.get("proxy") or "")
+    lines = [l.strip() for l in tags.split("\n") if l.strip()]
+    parts = tags.replace("\n", " ").split()
+    # 依次尝试：已验证的组合行 → 各单标签（IP 级标签几乎必有图，挑对的那张
+    # 是质检的活）
+    combos = lines + parts
+    for attempt in combos:
+        if not attempt:
+            continue
+        url = ("https://safebooru.org/index.php?page=dapi&s=post&q=index"
+               "&tags=%s&limit=%d" % (urllib.parse.quote(attempt),
+                                      max(4, int(limit or 4) + 2)))
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            xml = op.open(req, timeout=6).read().decode("utf-8", "replace")
+        except Exception:                       # noqa: BLE001 图站抖动不拖垮主链路
+            continue
+        out: list = []
+        for pm in re.finditer(r'<post[^>]*?/>', xml):
+            tag = pm.group(0)
+            ident = re.search(r' id="(\d+)"', tag)
+            furl = re.search(r' sample_url="([^"]+)"', tag) or \
+                re.search(r' file_url="([^"]+)"', tag)
+            if not ident or not furl:
+                continue
+            u = furl.group(1)
+            if u.startswith("//"):
+                u = "https:" + u
+            elif not u.startswith("http"):
+                u = "https://safebooru.org/images/" + u
+            out.append({"url": u, "title": attempt})
+            if len(out) >= max(4, int(limit or 4)):
+                break
+        if out:
+            return out
+    return []
 
 
 def bing_image_search(cfg: dict, query: str, limit: int,
@@ -1483,7 +1613,7 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
 
     fallback = (mode == "bing") or bool(cfg.get("image_og_bing_fallback", True))
 
-    qc_on = vision_ready(cfg) and bool(cfg.get("image_qc", True))
+    qc_on = qc_available(cfg) and bool(cfg.get("image_qc", True))
     if not qc_on:
         # 不做质检：老行为，搜到 limit 张就贴 limit 张（排除本会话已贴过的）。
         if mode == "bing" or not og_source_available(cfg, source):
@@ -1529,7 +1659,10 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
         qc_budget = float(cfg.get("image_qc_timeout") or 12)
     except (TypeError, ValueError):
         qc_budget = 12.0
-    deadline = time.time() + qc_budget
+    # QC 预算只卡「判定」本身，与搜索阶段分开——搜索（og/Bing/safebooru 标签
+    # 翻译）有自己的超时；混在一个 deadline 里时，搜索一慢质检就一张都判不了
+    # （实测 0.0s 判 6 张 → 兜底直贴了未验证的图）。
+    started_all = time.time()
 
     def _search_once(excl: set) -> list:
         """跑一轮检索：官方 og 与 Bing 的候选**合并**去重（og 有字节优先排前）。
@@ -1539,6 +1672,12 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
         """
         og: list = []
         bing: list = []
+        booru: list = []
+        # safebooru（动漫角色立绘主战场，og/Bing 对 ACG 命中率很低）与
+        # og/Bing 并行跑——标签翻译要 ~5 秒，串行会把质检预算吃光
+        # （实测串行时 QC 一张都没判就到 deadline）。失败静默跳过。
+        booru_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        booru_fut = booru_pool.submit(safebooru_candidates, cfg, query, 4)
         if mode != "bing" and og_source_available(cfg, source):
             try:
                 og = og_image_search(cfg, query, pool_size, excl)
@@ -1549,12 +1688,18 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
             bing = bing_image_search(
                 dict(cfg, image_search_timeout=_og_budget(cfg)),
                 query, pool_size, history, excl)
-        if not og and not bing:
-            print("[配图] 官方来源页与 Bing 都没有可用图，查询：%s"
+        try:
+            booru = booru_fut.result(timeout=7)
+        except Exception as exc:                # noqa: BLE001
+            print("[配图] safebooru 链路异常：%s: %s"
+                  % (type(exc).__name__, str(exc)[:80]), flush=True)
+        booru_pool.shutdown(wait=False)
+        if not og and not bing and not booru:
+            print("[配图] 官方来源页、Bing、safebooru 都没有可用图，查询：%s"
                   % query[:30], flush=True)
         seen, merged = set(), []
-        for it in og + bing:
-            if it["url"] not in seen:
+        for it in booru + og + bing:            # booru 精确度最高，排最前
+            if it["url"] not in seen and it["url"] not in excl:
                 seen.add(it["url"])
                 merged.append(it)
         return merged[:pool_size]
@@ -1564,7 +1709,11 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
         batch = [it for it in _search_once(tried) if it["url"] not in tried]
         if not batch:
             break
-        # 质检单张压到 8 秒：免费档限流重，超了按放行算；总预算由 image_qc_timeout 卡死
+        # 每轮质检独立预算（image_qc_timeout）；整体再卡一道硬上限
+        # （质检预算 + 10 秒搜索余量），保证 /send 不超功能机的 25 秒硬超时。
+        deadline = min(time.time() + qc_budget,
+                       started_all + qc_budget + 6)
+        # 质检单张压到 8 秒：判定模型偶发抖动时不能拖死 /send
         kept = _vision_qc_filter(dict(cfg, vision_timeout=8), batch, query,
                                  deadline, want=limit)
         if kept:
@@ -1786,16 +1935,67 @@ _VISION_QC_PROMPT = ("判断这张图片的**画面主体**是否符合描述：
                      "只回答 YES 或 NO，不要任何其他文字。")
 
 
+def qc_available(cfg: dict) -> bool:
+    """配图质检能不能跑：判定模型后端配齐了没有。
+
+    - deepseek（默认）：主模型就是多模态，只要 api_key + model 配了就行，
+      不需要任何识图模型配置——主模型是已付费的稳定服务，没有免费档 429 问题。
+    - vision：识图模型三件套（vision_api_url / vision_model / vision_api_key）。
+    """
+    if _qc_backend(cfg) == "vision":
+        return vision_ready(cfg)
+    return bool((cfg.get("api_key") or "").strip() and (cfg.get("model") or "").strip())
+
+
+def _qc_backend(cfg: dict) -> str:
+    return str(cfg.get("qc_backend") or "deepseek").strip().lower()
+
+
+def _deepseek_qc_check(cfg: dict, data: bytes, query: str) -> str:
+    """让主模型（DeepSeek 原生多模态）做质检判定，返回原始回答文本。
+
+    与免费档识图不同：主模型是本服务已依赖、已付费的链路（聊天就在用），
+    没有第三方免费配额的单点故障。判定一次 ≈ 数百 image token，成本可忽略。
+    失败抛异常，由调用方统一按「未判定」处理。
+    """
+    data_uri, mime = _vision_image(cfg, data)
+    payload = {
+        "model": cfg.get("model"),
+        "max_tokens": 16,
+        # 实测不显式关思考会烧光 max_tokens 导致空回答（与 GLM 同坑）
+        "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": [
+            {"type": "image",
+             "source": {"type": "base64", "media_type": mime,
+                        "data": data_uri.split(",", 1)[1]}},
+            {"type": "text", "text": _VISION_QC_PROMPT % query},
+        ]}],
+    }
+    blocks, err = post_messages(dict(cfg, timeout=10), payload)
+    if err or not blocks:
+        raise RuntimeError("QC 判定失败：%s" % (err or "空回答"))
+    text = "".join(b.get("text", "") for b in blocks
+                   if isinstance(b, dict) and b.get("type") == "text")
+    if not text.strip():
+        raise RuntimeError("QC 判定空回答")
+    return text
+
+
 def vision_check_image(cfg: dict, data: bytes, query: str) -> bool | None:
     """配图质检：这张候选图是否符合用户的描述。
 
+    判定模型由 qc_backend 选：deepseek（默认，主模型原生多模态）/
+    vision（识图模型，免费但限流重）。
     返回 True=合格（明确 YES）/ False=不合格（明确 NO）/
-    None=未能判定（调用失败、429 限流、超时、空回答）。
-    未能判定按不合格处理（宁缺毋滥——识图挂掉时宁可无图，不贴没看过的图），
-    且调用方不得把 None 写进缓存（「没验证」不等于「合格」）。
+    None=未能判定（调用失败、超时、空回答）。
+    未能判定按不合格处理（宁缺毋滥），且调用方不得把 None 写进缓存
+    （「没验证」不等于「合格」）。
     """
     try:
-        text = _vision_post(cfg, _VISION_QC_PROMPT % query, data, 48)
+        if _qc_backend(cfg) == "vision":
+            text = _vision_post(cfg, _VISION_QC_PROMPT % query, data, 48)
+        else:
+            text = _deepseek_qc_check(cfg, data, query)
     except Exception as exc:                    # noqa: BLE001
         print("[识图] 质检调用失败，本张丢弃：%s" % str(exc)[:70], flush=True)
         return None
@@ -1845,6 +2045,8 @@ def _vision_qc_filter(cfg: dict, items: list, query: str, deadline: float,
         return []
     started = time.time()
     ok: list = []
+    judged = 0                                  # 拿到明确 YES/NO 的张数
+    attempted = 0                               # 实际送去判定的张数
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
         for it in items:
@@ -1853,16 +2055,18 @@ def _vision_qc_filter(cfg: dict, items: list, query: str, deadline: float,
             cached = _vision_qc_cached(it["url"])
             if cached is not None:
                 good = cached
+                judged += 1
             else:
                 data = it.get("data")
                 if not data:
-                    data = _download_image(it["url"], cfg, 3.0,
+                    data = _download_image(it["url"], cfg, 8.0,
                                            referer_of(it["url"]))
                     if data:
                         it = dict(it, data=data)
                 if not data:
                     continue
-                # 单张判定等待有上限：识图服务 429 重试链最坏 30 秒，
+                attempted += 1
+                # 单张判定等待有上限（免费档 429 退避链最坏 30 秒），
                 # 不能让它拖死 /send；超时按未判定算（丢弃，不缓存）
                 fut = pool.submit(vision_check_image, cfg, data, query)
                 try:
@@ -1871,9 +2075,20 @@ def _vision_qc_filter(cfg: dict, items: list, query: str, deadline: float,
                 except Exception:               # noqa: BLE001 超时/异常 = 未判定
                     good = None
                 if good is not None:
+                    judged += 1
                     _vision_qc_remember(it["url"], bool(good))
             if good is True:
                 ok.append(it)
+        if (not ok and items and not judged
+                and (attempted or time.time() >= deadline)):
+            # 一张都没拿到明确判定，且要么真的问过（后端挂）、要么预算被搜索
+            # 阶段烧光：直贴前 N 张——配图功能不能因为判定服务挂掉或超时而
+            # 整体消失（2026-11-29 下午 GLM 429 全天导致 0 图）。
+            # 注意「候选没有字节（下载失败）」不算：那只是没得判，不该把
+            # 没验证的图硬贴出去。候选顺序 = 检索相关度。
+            ok = items[:want]
+            print("[配图] 判定后端不可用或预算耗尽（0/%d 张有判定），未验证直贴 %d 张"
+                  % (len(items), len(ok)), flush=True)
         print("[配图] 质检：%d 张候选，%d 张合格「%s」（%.1fs）"
               % (len(items), len(ok), query[:20], time.time() - started),
               flush=True)

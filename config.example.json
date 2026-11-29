@@ -50,5 +50,6 @@
   "image_qc": true,
   "image_qc_pool": 3,
   "image_qc_rounds": 2,
-  "image_qc_timeout": 12
+  "image_qc_timeout": 12,
+  "qc_backend": "deepseek"
 }

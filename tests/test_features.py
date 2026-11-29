@@ -376,6 +376,7 @@ class FeatureTests(unittest.TestCase):
     def test_search_supplementary_respects_switch(self):
         """贴了图不补搜；没命中触发词不搜；命中且没贴图才搜。"""
         cfg = base_cfg("deepseek")
+        cfg["image_qc"] = False  # 本测试只看搜索侧开关，不测质检
         hit = [{"url": "https://img.example.com/1.jpg", "title": "猫"}]
         with mock.patch.object(app, "bing_image_search", return_value=hit) as bing:
             self.assertEqual(len(app.search_supplementary(cfg, "来几张猫的图片", False)), 1)
@@ -603,6 +604,7 @@ class FeatureTests(unittest.TestCase):
     def test_supplementary_images_gating(self):
         cfg = base_cfg("deepseek")
         cfg["image_search"] = "bing"
+        cfg["image_qc"] = False  # 本测试只看补图门控，不测质检
         fake = [{"url": "https://a.com/1.jpg", "title": "猫"}]
         with mock.patch.object(app, "bing_image_search", return_value=fake), \
              mock.patch.object(app, "save_image_ref", return_value="c" * 16), \
@@ -733,6 +735,7 @@ class FeatureTests(unittest.TestCase):
     def test_supplementary_official_prefers_og_then_bing(self):
         cfg = base_cfg("deepseek")
         cfg["image_search"] = "official"
+        cfg["image_qc"] = False  # 本测试只看 og/Bing 调度，不测质检
         og = [{"url": "https://a.com/og.jpg", "title": "", "data": b"x",
                "page": "https://p/1"}]
         bing = [{"url": "https://b.com/1.jpg", "title": "猫"}]
@@ -812,14 +815,59 @@ class FeatureTests(unittest.TestCase):
         """vision_api_key 为空 = 整体不启用（两类识图操作退回原行为）。"""
         cfg = base_cfg("deepseek")
         self.assertFalse(app.vision_ready(cfg))
+
+    def test_qc_backend_default_deepseek(self):
+        """QC 默认后端必须是主模型（DeepSeek）：不依赖免费识图、无 429 单点故障。"""
+        cfg = base_cfg("deepseek")
+        self.assertEqual(app._qc_backend(cfg), "deepseek")
+        # 主模型配齐 → 质检可用，即使识图三件套全空
+        self.assertTrue(app.qc_available(cfg))
+        cfg["qc_backend"] = "vision"
+        self.assertFalse(app.qc_available(cfg),
+                         "vision 后端必须有识图三件套才可用")
+        cfg.update({"vision_api_url": "u", "vision_model": "m",
+                    "vision_api_key": "k"})
+        self.assertTrue(app.qc_available(cfg))
+
+    def test_vision_qc_filter_judge_down_falls_back(self):
+        """判定后端整体不可用（全部未判定）→ 未验证直贴前 N 张，保证有图。"""
+        cfg = base_cfg("deepseek")
+        cfg["qc_backend"] = "deepseek"
+        items = [{"url": "https://a.com/%d.jpg" % i, "title": "t",
+                  "data": b"img%d" % i} for i in range(3)]
+        app._VISION_QC_CACHE.clear()
+        with mock.patch.object(app, "_deepseek_qc_check",
+                               side_effect=RuntimeError("接口返回 502")):
+            ok = app._vision_qc_filter(cfg, items, "歼-20", time.time() + 30,
+                                       want=2)
+        self.assertEqual(len(ok), 2, "后端全挂时必须兜底直贴，不能一张没有")
+        self.assertEqual([it["url"] for it in ok],
+                         ["https://a.com/0.jpg", "https://a.com/1.jpg"],
+                         "兜底按检索相关度顺序取前 N 张")
+        self.assertEqual(app._VISION_QC_CACHE.get("https://a.com/0.jpg"), None,
+                         "未判定结果不能进缓存")
+        app._VISION_QC_CACHE.clear()
+
+    def test_query_valid_rejects_pronoun_only(self):
+        """清洗后整句只有代词/否定字（「你没有」「那是啥」）不算有效查询。"""
+        self.assertFalse(app._query_valid("你没有"))
+        self.assertFalse(app._query_valid("那是啥"))
+        self.assertFalse(app._query_valid(""))
+        self.assertFalse(app._query_valid("重"))
+        self.assertTrue(app._query_valid("歼-20"))
+        self.assertTrue(app._query_valid("天童爱丽丝"))
         self.assertTrue(app.vision_ready(self._vision_cfg()))
         cfg2 = self._vision_cfg()
         cfg2["vision_api_key"] = "  "
         self.assertFalse(app.vision_ready(cfg2))
 
     def test_vision_check_image_parsing(self):
-        """质检只认明确 YES；NO/其他回答不合格；空回答与调用失败 = 未判定（丢弃）。"""
+        """质检只认明确 YES；NO/其他回答不合格；空回答与调用失败 = 未判定（丢弃）。
+
+        vision 后端走 _vision_post；deepseek 后端（默认）走 _deepseek_qc_check。
+        """
         cfg = self._vision_cfg()
+        cfg["qc_backend"] = "vision"
         cases = [("YES", True), ("yes", True), ("NO", False), ("no", False),
                  ("", None), ("拿不准", False)]
         for answer, expect in cases:
@@ -830,6 +878,16 @@ class FeatureTests(unittest.TestCase):
                                    side_effect=RuntimeError("boom")):
                 self.assertIsNone(app.vision_check_image(cfg, b"x", "柴犬"),
                                   "调用失败必须未判定（宁缺毋滥，不放行）")
+        # deepseek 后端：同样语义，拦截点换成 _deepseek_qc_check
+        cfg2 = base_cfg("deepseek")
+        cfg2["qc_backend"] = "deepseek"
+        with mock.patch.object(app, "_deepseek_qc_check", return_value="YES"):
+            self.assertTrue(app.vision_check_image(cfg2, b"x", "柴犬"))
+        with mock.patch.object(app, "_deepseek_qc_check", return_value="NO。"):
+            self.assertFalse(app.vision_check_image(cfg2, b"x", "柴犬"))
+        with mock.patch.object(app, "_deepseek_qc_check",
+                               side_effect=RuntimeError("接口返回 502")):
+            self.assertIsNone(app.vision_check_image(cfg2, b"x", "柴犬"))
 
     def test_vision_qc_filter_early_exit_and_cache(self):
         """凑够合格张数立即停；同一 URL 的判定结果走缓存不再问第二次。"""
@@ -856,14 +914,14 @@ class FeatureTests(unittest.TestCase):
         app._VISION_QC_CACHE.clear()
 
     def test_vision_qc_filter_failure_dropped_not_cached(self):
-        """识图失败/空回答的候选必须丢弃，且不写缓存（下次还要重新问）。"""
+        """判定失败 = 未判定：不写缓存（下次重新问）；全部失败时兜底直贴。"""
         cfg = self._vision_cfg()
         items = [{"url": "https://a.com/x.jpg", "title": "t", "data": b"img"}]
         app._VISION_QC_CACHE.clear()
         with mock.patch.object(app, "vision_check_image",
                                side_effect=RuntimeError("429")):
             ok = app._vision_qc_filter(cfg, items, "柴犬", time.time() + 30, want=2)
-        self.assertEqual(ok, [], "未判定 ≠ 合格，必须丢弃")
+        self.assertEqual(len(ok), 1, "后端全挂时兜底直贴，不能一张没有")
         self.assertEqual(app._VISION_QC_CACHE.get("https://a.com/x.jpg"), None,
                          "失败结果绝不能缓存成合格")
         # 恢复后同一 URL 能重新被判定（而不是命中 30 分钟的假「合格」缓存）
