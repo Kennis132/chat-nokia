@@ -8,9 +8,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -796,6 +798,141 @@ class FeatureTests(unittest.TestCase):
         self.assertIn("搜：", bar)
         self.assertIn("/?src=off", bar)
         self.assertIn("<b>", bar)
+
+    # ---------------- 识图模型（GLM-4.6V-Flash） ----------------
+
+    def _vision_cfg(self):
+        cfg = base_cfg("deepseek")
+        cfg["vision_api_url"] = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        cfg["vision_model"] = "glm-4.6v-flash"
+        cfg["vision_api_key"] = "test-vision-key"
+        return cfg
+
+    def test_vision_ready_requires_key(self):
+        """vision_api_key 为空 = 整体不启用（两类识图操作退回原行为）。"""
+        cfg = base_cfg("deepseek")
+        self.assertFalse(app.vision_ready(cfg))
+        self.assertTrue(app.vision_ready(self._vision_cfg()))
+        cfg2 = self._vision_cfg()
+        cfg2["vision_api_key"] = "  "
+        self.assertFalse(app.vision_ready(cfg2))
+
+    def test_vision_check_image_parsing(self):
+        """质检只认 YES/NO 开头；空回答与调用失败一律放行。"""
+        cfg = self._vision_cfg()
+        cases = [("YES", True), ("yes", True), ("NO", False), ("no", False),
+                 ("", True), ("拿不准", True)]
+        for answer, expect in cases:
+            with mock.patch.object(app, "_vision_post", return_value=answer):
+                self.assertEqual(app.vision_check_image(cfg, b"x", "柴犬"),
+                                 expect, "回答 %r" % answer)
+            with mock.patch.object(app, "_vision_post",
+                                   side_effect=RuntimeError("boom")):
+                self.assertTrue(app.vision_check_image(cfg, b"x", "柴犬"),
+                                "调用失败必须放行")
+
+    def test_vision_qc_filter_early_exit_and_cache(self):
+        """凑够合格张数立即停；同一 URL 的判定结果走缓存不再问第二次。"""
+        cfg = self._vision_cfg()
+        items = [{"url": "https://a.com/%d.jpg" % i, "title": "t",
+                  "data": b"img%d" % i} for i in range(5)]
+        app._VISION_QC_CACHE.clear()
+        calls = []
+
+        def fake_check(cfg_, data, query):
+            calls.append(data)
+            return data.endswith(b"0") or data.endswith(b"1")   # 前 2 张合格
+
+        with mock.patch.object(app, "vision_check_image", side_effect=fake_check):
+            ok = app._vision_qc_filter(cfg, items, "柴犬", time.time() + 30, want=2)
+        self.assertEqual(len(ok), 2)
+        self.assertEqual(len(calls), 2, "凑够 2 张就该停，不应问满 5 张")
+        # 缓存生效：再过滤一次同一批，零次真实调用
+        calls.clear()
+        with mock.patch.object(app, "vision_check_image", side_effect=fake_check):
+            ok2 = app._vision_qc_filter(cfg, items, "柴犬", time.time() + 30, want=2)
+        self.assertEqual(len(ok2), 2)
+        self.assertEqual(len(calls), 0, "命中缓存时不应再调识图模型")
+        app._VISION_QC_CACHE.clear()
+
+    def test_search_supplementary_qc_retries_next_round(self):
+        """第一轮候选全不合格 → 触发重搜（排除已试 URL）→ 第二轮合格才贴。"""
+        cfg = self._vision_cfg()
+        cfg["image_search"] = "bing"
+        cfg["image_search_max"] = 2
+        cfg["image_qc_rounds"] = 2
+        round1 = [{"url": "https://a.com/bad1.jpg", "title": "t"},
+                  {"url": "https://a.com/bad2.jpg", "title": "t"}]
+        round2 = [{"url": "https://a.com/good.jpg", "title": "t",
+                   "data": b"img"}]
+        seen: list = []
+
+        def fake_bing(cfg_, query, limit, history=None, exclude=None):
+            seen.append(set(exclude or ()))
+            return round2 if seen[-1] else round1
+
+        app._OG_CACHE.clear()
+        with mock.patch.object(app, "bing_image_search", side_effect=fake_bing), \
+             mock.patch.object(app, "_download_image", return_value=None), \
+             mock.patch.object(app, "wants_images", return_value=True), \
+             mock.patch.object(app, "image_query", return_value="柴犬"), \
+             mock.patch.object(app, "vision_check_image",
+                               side_effect=lambda c, d, q: d == b"img"):
+            out = app.search_supplementary(cfg, "来几张柴犬的图片", False, [])
+        self.assertEqual([it["url"] for it in out], ["https://a.com/good.jpg"])
+        self.assertEqual(seen[0], set(), "第一轮不带排除")
+        self.assertEqual(seen[1], {it["url"] for it in round1},
+                         "第二轮必须排除第一轮不合格的 URL")
+
+    def test_search_supplementary_qc_all_rejected_returns_empty(self):
+        """两轮都全不合格：宁可没图，不贴不符合描述的图。"""
+        cfg = self._vision_cfg()
+        cfg["image_search"] = "bing"
+        cfg["image_search_max"] = 2
+        cfg["image_qc_rounds"] = 2
+
+        def fake_bing(cfg_, query, limit, history=None, exclude=None):
+            return [{"url": "https://a.com/x%d.jpg" % len(exclude or ()),
+                     "title": "t"}]
+
+        app._OG_CACHE.clear()
+        with mock.patch.object(app, "bing_image_search", side_effect=fake_bing), \
+             mock.patch.object(app, "wants_images", return_value=True), \
+             mock.patch.object(app, "image_query", return_value="柴犬"), \
+             mock.patch.object(app, "vision_check_image", return_value=False):
+            out = app.search_supplementary(cfg, "来几张柴犬的图片", False, [])
+        self.assertEqual(out, [])
+
+    def test_transcript_injects_image_desc(self):
+        """识图桥的图片描述只在 transcript 里拼给模型，原样回放其他记录。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.jsonl"
+            rec = {"role": "user",
+                   "content": [{"type": "text", "text": "这是什么"}],
+                   "image_desc": "一只柴犬坐在雪地里"}
+            app.append_records(path, [rec])
+            hist = app.transcript(path)
+            records = app.read_records(path)
+        self.assertEqual(len(hist[0]["content"]), 2)
+        self.assertEqual(hist[0]["content"][0]["text"], "这是什么")
+        self.assertIn("柴犬", hist[0]["content"][1]["text"])
+        # 页面渲染不应出现描述（display_items 只读 content 块）
+        shown = app.display_items(records)
+        self.assertEqual(shown[0]["text"], "这是什么")
+
+    def test_package_config_covers_vision(self):
+        """发布包的示例配置与凭据收集清单都必须覆盖 vision_api_key。"""
+        self.assertIn("vision_api_key", app.DEFAULT_CONFIG)
+        spec = importlib.util.spec_from_file_location(
+            "bp", Path(__file__).resolve().parent.parent / "tools" / "build_package.py")
+        bp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bp)
+        self.assertIn("vision_api_key", bp.CONFIG_EXAMPLE)
+        self.assertEqual(bp.CONFIG_EXAMPLE["vision_api_key"], "")
+        vals = list(bp._iter_secret_values(
+            {"vision_api_key": "VKEY77777", "api_key": "DKEY45678"}))
+        self.assertTrue(any(v.startswith("VKEY") for v in vals),
+                        "collect_local_secrets 必须能收集 vision_api_key")
 
 
 if __name__ == "__main__":

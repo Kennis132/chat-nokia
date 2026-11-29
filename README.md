@@ -57,6 +57,7 @@ NokiaWeb 服务已启动
   口令： 已启用（首次访问需输入）
   联网： 开（官方服务端搜索）
   配图： 开（最多 2 张，缩到 220 px）
+  识图： glm-4.6v-flash / 质检开（不合格重搜）
   补图： 官方检索→来源页 og:image
   人设： 720 字（system_prompt 已加载）
   停止： Ctrl+C
@@ -100,6 +101,16 @@ NokiaWeb 服务已启动
 | `image_search_keywords` | 见 `src/app.py` | 触发文字配图的关键词列表 |
 | `image_thumb_px` | `220` | 缩略图宽度，对齐页面 `<img width="220">` |
 | `image_fetch_timeout` | `5` | 下载原图的超时（秒），失败退回 302 原图 |
+| `vision_api_url` | 智谱 `paas/v4` | 识图模型 API 地址（OpenAI 兼容） |
+| `vision_model` | `glm-4.6v-flash` | 识图模型；负责贴图转文字描述与配图质检 |
+| `vision_api_key` | `""` | 识图模型 Key；留空 = 不启用识图（发布包里必须为空，首次部署手填） |
+| `vision_timeout` | `15` | 单次识图调用超时（秒） |
+| `vision_max_image_px` | `448` | 送去识图前先缩到这个宽度 |
+| `image_qc` | `true` | 配图质检开关（需要识图 Key） |
+| `image_qc_pool` | `3` | 质检模式候选池 = 最多张数 × 此倍数 |
+| `image_qc_rounds` | `2` | 最多搜几轮：一轮全不合格才触发重搜 |
+| `image_qc_timeout` | `12` | 质检 + 重搜的总预算（秒） |
+| `image_qc` | `true` | 配图质检开关（需要 `vision_api_key`） |
 | `search_default` | `deepseek` | 默认搜索来源（`search_providers` 里的键）。官方不额外计费，所以默认用它 |
 | `search_providers` | 见下 | 多个搜索来源（对象）：键是内部名（也用于网页上的 `?src=` 切换），值为 `type`/`label`/`base_url`/`api_key`/`model`/`timeout_s`/... 内置 `deepseek`（官方，无需搜索 Key）、`tavily`、`exa` |
 | `access_code` | `""` | **访问口令。留空 = 不设闸门。暴露公网前必须填！** |
@@ -110,11 +121,30 @@ NokiaWeb 服务已启动
 
 Opera Mini 4.4 没有文件上传，所以「贴图」是**图片链接**，不是从手机相册选图。
 
-- 对话页的「图片链接」填 `http/https` 地址；提交时服务端构造 Anthropic `image` 块，`deepseek-flash` 识图。
-- 只贴图不写字时，自动用「描述这张图片。」作为提问。
+- 对话页的「图片链接」填 `http/https` 地址；只贴图不写字时，自动用「描述这张图片。」作为提问。
+- **识图桥（配了 `vision_api_key` 时启用）**：服务端先把图（缩到 `vision_max_image_px`）
+  交给识图模型（`vision_model`，默认智谱 `glm-4.6v-flash`，免费）出一段文字描述，
+  描述以 `[用户贴的图片内容] …` 拼进发给主模型的上下文——**页面上仍显示原图**，
+  模型读到的是描述；描述只存记录的 `image_desc` 字段，页面上不会重复显示。
+  识图调用失败（限流/超时）会自动**退回原生多模态**（直接给 `deepseek-flash` 发 image 块），不影响回答。
+- 没配识图 Key 时维持原行为：直接构造 Anthropic `image` 块，靠主模型自己的多模态能力识图。
 - 官方来源下，图片 + 提问还会触发官方**以图搜图**；tavily/exa 下只做识图。
 - 页面通过 `/i/<16位ID>` 显示：服务端缩到 220px 再下发，`?full=1` 才是原图的 302。
 - 链接上限 2048 字符；JPEG/PNG/GIF/WebP；原图防盗链或已失效时页面可能显示不出来。
+
+### 配图质检（识图模型把关）
+
+配了识图 Key 且 `image_qc` 开启时，**文字提问补图**多一道质检：
+
+1. 先按老流程搜出一大池候选（最多张数 × `image_qc_pool`，og 与 Bing 候选合并去重）；
+2. 按相关度顺序逐张问识图模型「这张是否符合用户描述」，
+   **凑够 `image_search_max` 张合格立即停**（免费档限流重，能少问就少问）；
+3. 一轮全不合格 → **重搜**（排除本轮已试的 URL，`image_qc_rounds` 轮封顶）；
+   两轮都不合格就**不贴图**——宁可没图，不贴「魔王泳装搜出印度教游行」那种错图；
+4. 判定结果按 URL 缓存半小时；识图服务整体不可用（持续 429/超时）时**放行**，
+   自动退化回不质检的老行为，配图功能不会因识图挂掉而消失。
+5. 质检 + 重搜的总预算由 `image_qc_timeout`（默认 12 秒）卡死，单张判定等待再封 8 秒，
+   保证 `/send` 不超功能机的 25 秒硬超时。
 
 ### 搜索结果配图（官方以图搜图）
 
@@ -392,7 +422,6 @@ python tools/operamini_probe.py http://127.0.0.1:8000/
 ## 八、排错
 
 | 现象 | 原因与处理 |
-|---|---|
 | 打开首页一直显示 Key 输入页 | `data/config.json` 里 `api_key` 为空。也可能是环境变量没传对 |
 | 发消息报 `接口返回 401` | Key 无效或过期，去 DeepSeek 控制台重新签发 |
 | 发消息报「网络不可达 / 10061」 | 本机代理软件没在运行。把 `config.json` 的 `proxy` 留空即可（DeepSeek 可直连） |

@@ -58,6 +58,16 @@ CONFIG_EXAMPLE = {
     "image_result_max": 2,
     "image_thumb_px": 220,
     "image_fetch_timeout": 5,
+    # 识图模型（GLM-4.6V-Flash）：发布包里必须是空 Key，首次部署手填
+    "vision_api_url": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+    "vision_model": "glm-4.6v-flash",
+    "vision_api_key": "",
+    "vision_timeout": 15,
+    "vision_max_image_px": 448,
+    "image_qc": True,
+    "image_qc_pool": 3,
+    "image_qc_rounds": 2,
+    "image_qc_timeout": 12,
     "image_search": "bing",
     "image_search_max": 2,
     "image_search_timeout": 6,
@@ -272,7 +282,7 @@ def _iter_secret_values(obj):
     """递归找出配置里所有 api_key / access_code（含 search_providers 下的）。"""
     if isinstance(obj, dict):
         for key, val in obj.items():
-            if key in ("api_key", "access_code") and isinstance(val, str):
+            if key in ("api_key", "access_code", "vision_api_key") and isinstance(val, str):
                 yield val
             elif isinstance(val, (dict, list)):
                 yield from _iter_secret_values(val)

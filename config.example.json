@@ -40,5 +40,14 @@
     }
   },
   "access_code": "",
-  "proxy": ""
+  "proxy": "",
+  "vision_api_url": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+  "vision_model": "glm-4.6v-flash",
+  "vision_api_key": "",
+  "vision_timeout": 15,
+  "vision_max_image_px": 448,
+  "image_qc": true,
+  "image_qc_pool": 3,
+  "image_qc_rounds": 2,
+  "image_qc_timeout": 12
 }
