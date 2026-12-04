@@ -10,7 +10,7 @@
   "image_result_max": 2,
   "image_thumb_px": 220,
   "image_fetch_timeout": 5,
-  "image_search": "bing",
+  "image_search": "official",
   "image_search_max": 2,
   "image_search_timeout": 6,
   "image_query_plan": true,
@@ -49,11 +49,5 @@
   "vision_api_key": "",
   "vision_timeout": 15,
   "vision_max_image_px": 448,
-  "vision_bridge": false,
-  "image_qc": true,
-  "image_qc_pool": 3,
-  "image_qc_rounds": 2,
-  "image_qc_timeout": 12,
-  "image_qc_min_score": 6,
-  "qc_backend": "deepseek"
+  "vision_bridge": false
 }

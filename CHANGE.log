@@ -5,6 +5,21 @@
 
 ## 2026-12-04
 
+- **20:xx 清除冗余代码并复查功能可用**
+  - 删除已下线的视觉打分质检整条链路（src/app.py 原 2109-2344，15 个符号 +
+    缓存/锁）：主链路早已改走确定性过滤，这些函数只被过期测试引用。
+  - 删除死配置 6 项（image_qc / image_qc_pool / image_qc_rounds /
+    image_qc_timeout / image_qc_min_score / qc_backend），同步 DEFAULT_CONFIG、
+    config.example.json、tools/build_package.py、README。
+  - 删除零引用函数 official_search_enabled、仅测试引用的 supplementary_images
+    包装；image_plan 不再返回 rubric；示例配置和发布包配置的 image_search
+    统一为 official；修正过时注释。
+  - 测试删除 7 个纯 QC 用例、改写 3 个引用 QC mock 的用例：61 → 54 项全通过
+    （2 跳过）。src/app.py 3583 → 3326 行，测试 1171 → 1047 行。
+  - 复查：py_compile、示例配置 JSON 校验通过；无重复定义、无 QC 符号残留。
+    本地服务常驻启动（PID 34392），主页 200、登录后「搜/图/识图」三条切换条齐全；
+    端到端「雪地里的柴犬照片」10.3 秒返回 2 张图（在 25 秒硬超时内）。
+
 - **20:xx 删掉视觉打分裁判，回归通用搜索引擎直接贴图**
   （Kenny 实测「搜索一张《星塔旅人》魔王的同人图」耗时 42.8 秒、贴出
   wallpapersafari 壁纸却打 10 分，评价「语言模型说一套、图片搜一套，

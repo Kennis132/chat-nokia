@@ -58,8 +58,8 @@ NokiaWeb 服务已启动
   口令： 已启用（首次访问需输入）
   联网： 开（官方服务端搜索）
   配图： 开（最多 2 张，缩到 220 px）
-  识图： glm-4.6v-flash / 质检开（不合格重搜）
-  补图： 官方检索→来源页 og:image
+  识图： 默认原生多模态（页面可切到 glm-4.6v-flash 模型桥）
+  补图： LLM 检索词 → ddgs/ACG 图源 → 确定性过滤
   人设： 720 字（system_prompt 已加载）
   停止： Ctrl+C
 ```
@@ -106,13 +106,11 @@ NokiaWeb 服务已启动
 | `image_thumb_px` | `220` | 缩略图宽度，对齐页面 `<img width="220">` |
 | `image_fetch_timeout` | `5` | 下载原图的超时（秒），失败退回 302 原图 |
 | `vision_api_url` | 智谱 `paas/v4` | 识图模型 API 地址（OpenAI 兼容） |
-| `vision_model` | `glm-4.6v-flash` | 识图桥模型；开 `vision_bridge` 时负责贴图转描述（配图质检已不再用它） |
+| `vision_model` | `glm-4.6v-flash` | 识图桥模型；开 `vision_bridge` 时负责贴图转描述 |
 | `vision_api_key` | `""` | 识图模型 Key；留空 = 不启用识图（发布包里必须为空，首次部署手填） |
 | `vision_timeout` | `15` | 单次识图调用超时（秒） |
 | `vision_max_image_px` | `448` | 送去识图前先缩到这个宽度 |
 | `vision_bridge` | `false` | 贴图识图桥默认值：true = 默认走桥；false（默认）= 默认原生。页面「识图」切换条（Cookie）优先于此值 |
-| `image_qc` | `false` | **已弃用**：视觉打分质检。主链路已改确定性过滤，此键仅为兼容旧配置保留 |
-| `qc_backend` | `deepseek` | 质检判定模型：`deepseek` = 主模型原生多模态（默认，已付费稳定）；`vision` = 识图模型（免费但限流重） |
 | `search_default` | `deepseek` | 默认搜索来源（`search_providers` 里的键）。官方不额外计费，所以默认用它 |
 | `search_providers` | 见下 | 多个搜索来源（对象）：键是内部名（也用于网页上的 `?src=` 切换），值为 `type`/`label`/`base_url`/`api_key`/`model`/`timeout_s`/... 内置 `deepseek`（官方，无需搜索 Key）、`tavily`、`exa` |
 | `access_code` | `""` | **访问口令。留空 = 不设闸门。暴露公网前必须填！** |
@@ -157,8 +155,8 @@ Opera Mini 4.4 没有文件上传，所以「贴图」是**图片链接**，不�
    2026-12-04 实测从原来 42.8 秒降到 4~7 秒，稳稳在功能机 25 秒硬超时内。
 
 旧的打分质检（`image_qc` / `image_qc_pool` / `image_qc_rounds` /
-`image_qc_timeout` / `image_qc_min_score` / `qc_backend`）已整体下线，
-相关函数保留在代码里但主链路不再调用。
+`image_qc_timeout` / `image_qc_min_score` / `qc_backend`）及其代码已于
+2026-12-04 整体删除；旧配置文件里若还留着这些键，会被加载器忽略。
 
 ### 搜索结果配图（官方以图搜图）
 

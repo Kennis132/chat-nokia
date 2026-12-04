@@ -376,7 +376,6 @@ class FeatureTests(unittest.TestCase):
     def test_search_supplementary_respects_switch(self):
         """贴了图不补搜；没命中触发词不搜；命中且没贴图才搜。"""
         cfg = base_cfg("deepseek")
-        cfg["image_qc"] = False  # 本测试只看搜索侧开关，不测质检
         cfg["image_query_plan"] = False
         hit = [{"url": "https://img.example.com/1.jpg", "title": "猫"}]
         with mock.patch.object(app, "ddgs_image_search", return_value=[]), \
@@ -603,22 +602,23 @@ class FeatureTests(unittest.TestCase):
         with mock.patch.object(app, "build_opener", return_value=self._mock_bing("<html></html>")):
             self.assertEqual(app.bing_image_search(cfg2, "猫", 2), [])
 
-    def test_supplementary_images_gating(self):
+    def test_supplementary_gating(self):
+        """补图门控：搜完落库走 attach_images；用户贴图 / 无触发词都不搜。"""
         cfg = base_cfg("deepseek")
         cfg["image_search"] = "bing"
-        cfg["image_qc"] = False  # 本测试只看补图门控，不测质检
         cfg["image_query_plan"] = False
         fake = [{"url": "https://a.com/1.jpg", "title": "猫"}]
         with mock.patch.object(app, "ddgs_image_search", return_value=[]), \
              mock.patch.object(app, "bing_image_search", return_value=fake), \
              mock.patch.object(app, "save_image_ref", return_value="c" * 16), \
              mock.patch.object(app, "queue_thumb") as q:
-            self.assertEqual(app.supplementary_images(cfg, "帮我找几张猫的图片", False), ["c" * 16])
+            items = app.search_supplementary(cfg, "帮我找几张猫的图片", False)
+            self.assertEqual(app.attach_images(cfg, items), ["c" * 16])
             q.assert_called_once()
             # 用户已贴图 → 不补
-            self.assertEqual(app.supplementary_images(cfg, "帮我找几张猫的图片", True), [])
+            self.assertEqual(app.search_supplementary(cfg, "帮我找几张猫的图片", True), [])
             # 没命中触发词 → 不搜
-            self.assertEqual(app.supplementary_images(cfg, "今天天气", False), [])
+            self.assertEqual(app.search_supplementary(cfg, "今天天气", False), [])
 
     # ------------------------------------------------ 官方检索 → 来源页 og:image
     @staticmethod
@@ -739,7 +739,6 @@ class FeatureTests(unittest.TestCase):
     def test_supplementary_official_prefers_og_then_bing(self):
         cfg = base_cfg("deepseek")
         cfg["image_search"] = "official"
-        cfg["image_qc"] = False  # 本测试只看 og/Bing 调度，不测质检
         cfg["image_query_plan"] = False
         og = [{"url": "https://a.com/og.jpg", "title": "", "data": b"x",
                "page": "https://p/1"}]
@@ -824,38 +823,6 @@ class FeatureTests(unittest.TestCase):
         cfg = base_cfg("deepseek")
         self.assertFalse(app.vision_ready(cfg))
 
-    def test_qc_backend_default_deepseek(self):
-        """QC 默认后端必须是主模型（DeepSeek）：不依赖免费识图、无 429 单点故障。"""
-        cfg = base_cfg("deepseek")
-        self.assertEqual(app._qc_backend(cfg), "deepseek")
-        # 主模型配齐 → 质检可用，即使识图三件套全空
-        self.assertTrue(app.qc_available(cfg))
-        cfg["qc_backend"] = "vision"
-        self.assertFalse(app.qc_available(cfg),
-                         "vision 后端必须有识图三件套才可用")
-        cfg.update({"vision_api_url": "u", "vision_model": "m",
-                    "vision_api_key": "k"})
-        self.assertTrue(app.qc_available(cfg))
-
-    def test_vision_qc_filter_judge_down_falls_back(self):
-        """判定后端整体不可用（全部未判定）→ 未验证直贴前 N 张，保证有图。"""
-        cfg = base_cfg("deepseek")
-        cfg["qc_backend"] = "deepseek"
-        items = [{"url": "https://a.com/%d.jpg" % i, "title": "t",
-                  "data": b"img%d" % i} for i in range(3)]
-        app._VISION_QC_CACHE.clear()
-        with mock.patch.object(app, "_deepseek_qc_check",
-                               side_effect=RuntimeError("接口返回 502")):
-            ok = app._vision_qc_filter(cfg, items, "歼-20", time.time() + 30,
-                                       want=2)
-        self.assertEqual(len(ok), 2, "后端全挂时必须兜底直贴，不能一张没有")
-        self.assertEqual([it["url"] for it in ok],
-                         ["https://a.com/0.jpg", "https://a.com/1.jpg"],
-                         "兜底按检索相关度顺序取前 N 张")
-        self.assertEqual(app._VISION_QC_CACHE.get("https://a.com/0.jpg"), None,
-                         "未判定结果不能进缓存")
-        app._VISION_QC_CACHE.clear()
-
     def test_query_valid_rejects_pronoun_only(self):
         """清洗后整句只有代词/否定字（「你没有」「那是啥」）不算有效查询。"""
         self.assertFalse(app._query_valid("你没有"))
@@ -869,77 +836,6 @@ class FeatureTests(unittest.TestCase):
         cfg2["vision_api_key"] = "  "
         self.assertFalse(app.vision_ready(cfg2))
 
-    def test_vision_score_image_parsing(self):
-        """打分制质检：回答解析成 0~10 整数；解析不出与调用失败 = 未判定（丢弃）。
-
-        vision 后端走 _vision_post；deepseek 后端（默认）走 _deepseek_qc_check。
-        """
-        cfg = self._vision_cfg()
-        cfg["qc_backend"] = "vision"
-        cases = [("8", 8), (" 7 ", 7), ("10", 10), ("0", 0), ("分数：9", 9),
-                 ("8/10", 8), ("很高", None), ("", None), ("12", None),
-                 ("无法判断", None)]
-        for answer, expect in cases:
-            with mock.patch.object(app, "_vision_post", return_value=answer):
-                self.assertEqual(app.vision_score_image(cfg, b"x", "柴犬"),
-                                 expect, "回答 %r" % answer)
-            with mock.patch.object(app, "_vision_post",
-                                   side_effect=RuntimeError("boom")):
-                self.assertIsNone(app.vision_score_image(cfg, b"x", "柴犬"),
-                                  "调用失败必须未判定（宁缺毋滥，不放行）")
-        # deepseek 后端：同样语义，拦截点换成 _deepseek_qc_check
-        cfg2 = base_cfg("deepseek")
-        cfg2["qc_backend"] = "deepseek"
-        with mock.patch.object(app, "_deepseek_qc_check", return_value="8"):
-            self.assertEqual(app.vision_score_image(cfg2, b"x", "柴犬"), 8)
-        with mock.patch.object(app, "_deepseek_qc_check", return_value="不合格"):
-            self.assertIsNone(app.vision_score_image(cfg2, b"x", "柴犬"))
-        with mock.patch.object(app, "_deepseek_qc_check",
-                               side_effect=RuntimeError("接口返回 502")):
-            self.assertIsNone(app.vision_score_image(cfg2, b"x", "柴犬"))
-
-    def test_vision_qc_filter_top_score_selected(self):
-        """打分制：预算内全部候选都打分，只贴最高分的图（平分并列）；
-        同一 URL 的分数缓存后不再问第二次。"""
-        cfg = self._vision_cfg()
-        items = [{"url": "https://a.com/%d.jpg" % i, "title": "t",
-                  "data": b"img%d" % i} for i in range(5)]
-        scores = {b"img0": 6, b"img1": 9, b"img2": 3, b"img3": 9, b"img4": 7}
-        app._VISION_QC_CACHE.clear()
-        calls = []
-
-        def fake_score(cfg_, data, query, rubric=None):
-            calls.append(data)
-            return scores[data]
-
-        with mock.patch.object(app, "vision_score_image", side_effect=fake_score):
-            ok = app._vision_qc_filter(cfg, items, "柴犬", time.time() + 30, want=2)
-        self.assertEqual(len(calls), 5, "打分制要把候选都问一遍才能比出最高")
-        self.assertEqual([it["url"] for it in ok],
-                         ["https://a.com/1.jpg", "https://a.com/3.jpg"],
-                         "只贴最高分（9 分）的图，平分并列，7 分的也不贴")
-        # 缓存生效：再过滤一次同一批，零次真实调用，结果一致
-        calls.clear()
-        with mock.patch.object(app, "vision_score_image", side_effect=fake_score):
-            ok2 = app._vision_qc_filter(cfg, items, "柴犬", time.time() + 30, want=2)
-        self.assertEqual(len(calls), 0, "命中缓存时不应再调识图模型")
-        self.assertEqual([it["url"] for it in ok2],
-                         ["https://a.com/1.jpg", "https://a.com/3.jpg"])
-        app._VISION_QC_CACHE.clear()
-
-    def test_vision_qc_filter_below_threshold_returns_empty(self):
-        """最高分低于 image_qc_min_score → 返回空（触发上层重搜），一张不贴。"""
-        cfg = self._vision_cfg()
-        cfg["image_qc_min_score"] = 6
-        items = [{"url": "https://a.com/x.jpg", "title": "t", "data": b"img"}]
-        app._VISION_QC_CACHE.clear()
-        with mock.patch.object(app, "vision_score_image", return_value=5):
-            ok = app._vision_qc_filter(cfg, items, "柴犬", time.time() + 30, want=2)
-        self.assertEqual(ok, [], "最高分 5 < 阈值 6：不能贴，返回空触发重搜")
-        self.assertEqual(app._VISION_QC_CACHE.get("https://a.com/x.jpg")[1], 5,
-                         "明确解析出的分数要缓存")
-        app._VISION_QC_CACHE.clear()
-
     def test_search_supplementary_exclude_session_images(self):
         """本会话已贴过的 URL 必须被排除：换措辞重问不该捞回同一张图。"""
         cfg = self._vision_cfg()
@@ -947,7 +843,7 @@ class FeatureTests(unittest.TestCase):
         cfg["image_query_plan"] = False
         old_url = "https://old.com/same.jpg"
         new_url = "https://new.com/fresh.jpg"
-        app._VISION_QC_CACHE.clear(); app._OG_CACHE.clear()
+        app._OG_CACHE.clear()
         with mock.patch.object(app, "ddgs_image_search", return_value=[]), \
              mock.patch.object(app, "bing_image_search",
                                return_value=[{"url": old_url, "title": "t"},
@@ -955,8 +851,7 @@ class FeatureTests(unittest.TestCase):
                                               "data": b"img"}]), \
              mock.patch.object(app, "_download_image", return_value=None), \
              mock.patch.object(app, "wants_images", return_value=True), \
-             mock.patch.object(app, "image_query", return_value="天童爱丽丝"), \
-             mock.patch.object(app, "vision_score_image", return_value=10):
+             mock.patch.object(app, "image_query", return_value="天童爱丽丝"):
             out = app.search_supplementary(cfg, "天童爱丽丝的图片", False, [],
                                            exclude={old_url})
         self.assertEqual([it["url"] for it in out], [new_url],
@@ -969,8 +864,7 @@ class FeatureTests(unittest.TestCase):
         cfg["image_search_max"] = 2
         cfg["image_query_plan"] = True
         plan = {"web_query": "Pomeranian dog in snow", "acg": False,
-                "booru_tags": "", "rubric": [], "query": "柴犬",
-                "fallback": False}
+                "booru_tags": "", "query": "柴犬", "fallback": False}
         seen: list = []
         with mock.patch.object(app, "image_plan", return_value=plan), \
              mock.patch.object(app, "ddgs_image_search",
@@ -1079,14 +973,13 @@ class FeatureTests(unittest.TestCase):
         self.assertIn("<b>模型桥</b>", bar_bridge)
         self.assertIn('/?vis=native', bar_bridge)
 
-    # ------------------------------------------------ 查询理解层 + LLM 评分依据
-    def test_image_plan_parses_acg_and_rubric(self):
-        """LLM 只产检索词 + ACG 判定 + 标签；不产 rubric；缓存不重问。"""
+    # ------------------------------------------------ 查询理解层
+    def test_image_plan_parses_acg_and_tags(self):
+        """LLM 只产检索词 + ACG 判定 + 标签；缓存不重问。"""
         cfg = base_cfg("deepseek")
         app._PLAN_CACHE.clear()
         answer = json.dumps({"web_query": "Arisu Tendo Blue Archive art",
-                             "acg": True, "booru_tags": "aris_(blue_archive) solo",
-                             "rubric": ["必须是爱丽丝本人", "必须是立绘不是截图"]},
+                             "acg": True, "booru_tags": "aris_(blue_archive) solo"},
                             ensure_ascii=False)
         with mock.patch.object(app, "post_messages",
                                return_value=([{"type": "text", "text": answer}], None),
@@ -1094,7 +987,6 @@ class FeatureTests(unittest.TestCase):
             plan = app.image_plan(cfg, "天童爱丽丝的立绘", [])
             self.assertTrue(plan["acg"])
             self.assertEqual(plan["web_query"], "Arisu Tendo Blue Archive art")
-            self.assertEqual(plan["rubric"], [], "查询理解层不再产打分依据")
             self.assertFalse(plan["fallback"])
             plan2 = app.image_plan(cfg, "天童爱丽丝的立绘", [])
             self.assertEqual(plan2, plan)
@@ -1114,28 +1006,9 @@ class FeatureTests(unittest.TestCase):
                 plan = app.image_plan(cfg, "来几张歼20的图片", [])
             self.assertTrue(plan["fallback"])
             self.assertFalse(plan["acg"])
-            self.assertEqual(plan["rubric"], [])
             self.assertEqual(plan["query"], "歼20")
             self.assertTrue(plan["web_query"])
         app._PLAN_CACHE.clear()
-
-    def test_qc_prompt_uses_rubric(self):
-        """有评分依据时提示词逐条列出，且不含原先的通用打分模板。"""
-        prompt = app._qc_prompt("歼20", ["必须是歼-20 本体", "不是游戏图标"])
-        self.assertIn("必须是歼-20 本体", prompt)
-        self.assertIn("评分依据供参考", prompt)
-        self.assertIn("只输出一个整数分数", prompt)
-        self.assertNotIn("画面主体必须是描述所指", prompt)
-
-    def test_qc_cache_key_isolated_by_rubric(self):
-        """同一张图 + 不同评分依据 → 缓存键不同，分数不会串。"""
-        url = "https://a.com/same.jpg"
-        app._VISION_QC_CACHE.clear()
-        a = app._qc_cache_key(url, ["必须是歼-20"])
-        b = app._qc_cache_key(url, ["必须是柴犬"])
-        self.assertNotEqual(a, b)
-        self.assertEqual(app._qc_cache_key(url), url)
-        app._VISION_QC_CACHE.clear()
 
     def test_acg_uses_safebooru_and_ddgs(self):
         """ACG 请求：safebooru（带 LLM 标签）+ ddgs 动漫限定词，两路并行。"""
@@ -1144,7 +1017,7 @@ class FeatureTests(unittest.TestCase):
         cfg["image_search_max"] = 2
         plan = {"web_query": "Arisu Tendo art", "acg": True,
                 "booru_tags": "aris_(blue_archive) solo",
-                "rubric": ["必须是爱丽丝"], "query": "天童爱丽丝", "fallback": False}
+                "query": "天童爱丽丝", "fallback": False}
         calls = []
         with mock.patch.object(app, "image_plan", return_value=plan), \
              mock.patch.object(app, "ddgs_image_search",
@@ -1155,7 +1028,6 @@ class FeatureTests(unittest.TestCase):
                                side_effect=lambda c, q, n: (
                                    calls.append("booru:" + q) or
                                    [{"url": "https://booru/b.jpg", "title": "b"}])), \
-             mock.patch.object(app, "vision_score_image", return_value=9), \
              mock.patch.object(app, "_download_image", return_value=b"img"), \
              mock.patch.object(app, "wants_images", return_value=True), \
              mock.patch.object(app, "image_query", return_value="天童爱丽丝"):

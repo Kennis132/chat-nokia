@@ -102,8 +102,9 @@ DEFAULT_CONFIG = {
     # 文字提问配图（官方图片搜索只认「用户消息带图」，纯文字驱动不了，所以另走一条路）：
     # 问句命中 image_search_keywords 里的词才补搜一次，图挂在同一条回答记录上。
     # image_search：
-    #   official = 官方服务端搜索先跑一次 → 拿来源页 URL → 抓页面的 og:image（默认，质量最好）
-    #   bing     = 抓 Bing 图片搜索结果（老方案，中文 ACG 长尾基本不可用）
+    #   official = 完整链路（默认）：ddgs 图搜主源 + safebooru / 来源页 og 补充，
+    #              Bing 仅在前三路全空时兜底；所有源共用同一个 LLM 改写后的检索词。
+    #   bing     = 跳过 og，其余同上
     #   off      = 关闭
     # 解析失败一律静默降级为无图，绝不影响文字回答。
     "image_search": "official",
@@ -173,14 +174,6 @@ DEFAULT_CONFIG = {
     "vision_max_image_px": 448,  # 送去识图前先缩到这个宽度（省流量、省时间）
     "vision_bridge": False,      # 贴图识图桥开关：True = 贴图先转文字描述再进上下文；
                                  # False（默认）= 贴图以 image 块直接给主模型
-    "image_qc": False,           # [已弃用] 视觉打分质检；主链路已改确定性过滤，忽略此键
-    "image_qc_pool": 3,          # 质检模式候选池 = 最多张数 × 此倍数
-    "image_qc_rounds": 2,        # 最多搜几轮：最高分不达标才触发重搜
-    "image_qc_timeout": 12,      # 质检 + 重搜的总预算（秒），超了就交现有结果
-    "image_qc_min_score": 6,     # 打分制质检：最高分低于此值视为全部不合格
-    "qc_backend": "deepseek",    # 质检判定模型：deepseek = 主模型原生多模态
-                                 # （已付费、稳定、无免费档限流问题，默认）；
-                                 # vision = 上面的识图模型（免费但限流重，易 429）
     "system_prompt": (
         "你是一个运行在功能手机上的助手的后端。请严格遵守："
         "1) 用简体中文回答；"
@@ -1036,17 +1029,17 @@ _PLAN_PROMPT = """你要为通用图片搜索引擎改写检索词。用户想�
 
 
 def _plan_fallback(cfg: dict, text: str, history: list | None) -> dict:
-    """语言模型不可用时的兜底计划：老正则查询，无 ACG，无 rubric。"""
+    """语言模型不可用时的兜底计划：老正则查询，无 ACG、无标签。"""
     q = image_query(cfg, text, history)
     return {"web_query": q, "acg": False, "booru_tags": "",
-            "rubric": [], "query": q, "fallback": True}
+            "query": q, "fallback": True}
 
 
 def image_plan(cfg: dict, text: str, history: list | None = None) -> dict:
     """一次语言模型调用，产出结构化检索计划；失败退回老清洗逻辑。
 
-    返回 dict：web_query / acg / booru_tags / rubric / query / fallback。
-    query 恒为原始清洗串（沿用给搜索源与日志），web_query 是给图搜的增强串。
+    返回 dict：web_query / acg / booru_tags / query / fallback。
+    query 恒为原始清洗串（沿用给日志），web_query 是唯一贯穿各图源的检索词。
     缓存 1 小时：同一句不重复烧 token。
     """
     text = (text or "").strip()
@@ -1078,9 +1071,8 @@ def image_plan(cfg: dict, text: str, history: list | None = None) -> dict:
             raise ValueError("web_query 为空")
         acg = bool(data.get("acg"))
         tags = str(data.get("booru_tags") or "").strip()[:180] if acg else ""
-        # rubric 字段保留为空是为了兼容仍读它的旧代码路径；新链路完全不用它。
         plan = {"web_query": wq, "acg": acg, "booru_tags": tags,
-                "rubric": [], "query": raw_query, "fallback": False}
+                "query": raw_query, "fallback": False}
     except Exception as exc:                    # noqa: BLE001 计划失败不影响配图主流程
         print("[配图] 查询理解失败，退回关键词清洗：%s" % str(exc)[:80],
               flush=True)
@@ -1932,13 +1924,6 @@ def attach_images(cfg: dict, items: list) -> list:
     return idents
 
 
-def supplementary_images(cfg: dict, text: str, has_user_image: bool,
-                         history: list | None = None) -> list:
-    """一步到位的兼容包装：搜完立刻落库，返回 [短 ID]。"""
-    return attach_images(
-        cfg, search_supplementary(cfg, text, has_user_image, history))
-
-
 # 通道能力声明：**必须拼在 system 最前面**（人设之前）。
 # 实测同样一句话 append 到 720 字人设末尾时，模型仍会回「此路不通，贴不了图」；
 # 挪到开头才稳定生效。人设原文不动，靠这条覆盖它。
@@ -2106,244 +2091,6 @@ def vision_describe_image(cfg: dict, data: bytes) -> str:
     return _vision_post(cfg, _VISION_DESC_PROMPT, data, 300)
 
 
-_VISION_QC_PROMPT = ("给这张图片的**画面主体**与描述「%s」的符合程度打一个 0~10 的整数分。\n"
-                     "画面主体必须是描述所指的人物/物体/场景本身"
-                     "（立绘、插画、绘画、照片、游戏截图等）：完全符合打 8~10 分，"
-                     "主体相关但有明显出入打 4~7 分，基本无关打 0~3 分。\n"
-                     "资料表格、技能/数值表、攻略图、装备数据图、纯文字图、"
-                     "聊天记录截图、以表格图标为主的拼贴图，一律打 0 分。\n"
-                     "只输出一个整数分数，不要任何其他文字。")
-
-_SCORE_RE = re.compile(r"(?<!\d)(10|[0-9])(?!\d)")
-
-
-def _parse_qc_score(text: str):
-    """从质检回答里解析 0~10 整数分；解析不出返回 None（视为未判定）。"""
-    m = _SCORE_RE.search(str(text or "").strip())
-    if not m:
-        return None
-    return int(m.group(1))
-
-
-def qc_available(cfg: dict) -> bool:
-    """配图质检能不能跑：判定模型后端配齐了没有。
-
-    - deepseek（默认）：主模型就是多模态，只要 api_key + model 配了就行，
-      不需要任何识图模型配置——主模型是已付费的稳定服务，没有免费档 429 问题。
-    - vision：识图模型三件套（vision_api_url / vision_model / vision_api_key）。
-    """
-    if _qc_backend(cfg) == "vision":
-        return vision_ready(cfg)
-    return bool((cfg.get("api_key") or "").strip() and (cfg.get("model") or "").strip())
-
-
-def _qc_backend(cfg: dict) -> str:
-    return str(cfg.get("qc_backend") or "deepseek").strip().lower()
-
-
-def _qc_prompt(query: str, rubric: list | None = None) -> str:
-    """质检提示词：有语言模型给的评分依据就逐条核对，否则用通用规则。"""
-    if not rubric:
-        return _VISION_QC_PROMPT % query
-    lines = "\n".join("%d. %s" % (i, x) for i, x in enumerate(rubric, 1))
-    return ("用户想要图：「%s」。\n语言模型给出以下评分依据供参考：\n%s\n"
-            "先判断画面主体是否就是用户要找的人物/物体/场景本身："
-            "是 → 基础 7 分，再按上面每条符合加 1 分（最多 10 分）；"
-            "是相似但不同的对象（如歼-35 当歼-20）→ 3~5 分；"
-            "完全无关 → 0~2 分。\n"
-            "资料表格/数值表/攻略图/纯文字图/聊天截图一律 0 分。\n"
-            "评分依据只作加分与排除相似错图的参考，不要因单条次要描述"
-            "（如姿势、画风、分辨率）不符就把本来正确的主体打到 0 分。\n"
-            "只输出一个整数分数，不要任何其他文字。" % (query, lines))
-
-
-def _deepseek_qc_check(cfg: dict, data: bytes, query: str,
-                       rubric: list | None = None) -> str:
-    """让主模型（DeepSeek 原生多模态）做质检判定，返回原始回答文本。
-
-    与免费档识图不同：主模型是本服务已依赖、已付费的链路（聊天就在用），
-    没有第三方免费配额的单点故障。判定一次 ≈ 数百 image token，成本可忽略。
-    失败抛异常，由调用方统一按「未判定」处理。
-    """
-    data_uri, mime = _vision_image(cfg, data)
-    payload = {
-        "model": cfg.get("model"),
-        "max_tokens": 16,
-        # 实测不显式关思考会烧光 max_tokens 导致空回答（与 GLM 同坑）
-        "thinking": {"type": "disabled"},
-        "messages": [{"role": "user", "content": [
-            {"type": "image",
-             "source": {"type": "base64", "media_type": mime,
-                        "data": data_uri.split(",", 1)[1]}},
-            {"type": "text", "text": _qc_prompt(query, rubric)},
-        ]}],
-    }
-    blocks, err = post_messages(dict(cfg, timeout=10), payload)
-    if err or not blocks:
-        raise RuntimeError("QC 判定失败：%s" % (err or "空回答"))
-    text = "".join(b.get("text", "") for b in blocks
-                   if isinstance(b, dict) and b.get("type") == "text")
-    if not text.strip():
-        raise RuntimeError("QC 判定空回答")
-    return text
-
-
-def vision_score_image(cfg: dict, data: bytes, query: str,
-                       rubric: list | None = None) -> int | None:
-    """配图质检（打分制）：给这张候选图与描述的符合程度打 0~10 分。
-
-    判定模型由 qc_backend 选：deepseek（默认，主模型原生多模态）/
-    vision（识图模型，免费但限流重）。
-    返回整数分；None=未能判定（调用失败、超时、回答解析不出分数）。
-    未能判定按丢弃处理（宁缺毋滥），且调用方不得把 None 写进缓存
-    （「没验证」不等于「合格」）。
-    """
-    try:
-        prompt = _qc_prompt(query, rubric)
-        if _qc_backend(cfg) == "vision":
-            text = _vision_post(cfg, prompt, data, 48)
-        else:
-            text = _deepseek_qc_check(cfg, data, query, rubric)
-    except Exception as exc:                    # noqa: BLE001
-        print("[识图] 质检调用失败，本张丢弃：%s" % str(exc)[:70], flush=True)
-        return None
-    score = _parse_qc_score(text)
-    if score is None:
-        print("[识图] 质检回答解析不出分数，本张丢弃：%r" % text.strip()[:30],
-              flush=True)
-    return score
-
-
-# 质检结果缓存：同一 URL 半小时内不重复问识图模型（免费档限流严，问一次很贵）
-_VISION_QC_CACHE: dict = {}
-_VISION_QC_TTL = 1800
-_VISION_QC_LOCK = threading.Lock()
-
-
-def _qc_cache_key(url: str, rubric: list | None = None) -> str:
-    """缓存键含评分依据：同一张图对不同 rubric 分数会不同。"""
-    if not rubric:
-        return url
-    return url + "|" + hashlib.md5("\u2016".join(rubric).encode("utf-8")).hexdigest()[:12]
-
-
-def _vision_qc_cached(url: str, rubric: list | None = None):
-    key = _qc_cache_key(url, rubric)
-    with _VISION_QC_LOCK:
-        hit = _VISION_QC_CACHE.get(key)
-        if hit and time.time() - hit[0] < _VISION_QC_TTL:
-            return hit[1]
-    return None
-
-
-def _vision_qc_remember(url: str, score: int, rubric: list | None = None) -> None:
-    key = _qc_cache_key(url, rubric)
-    with _VISION_QC_LOCK:
-        _VISION_QC_CACHE[key] = (time.time(), int(score))
-        if len(_VISION_QC_CACHE) > 500:
-            for old in sorted(_VISION_QC_CACHE.items(), key=lambda kv: kv[1][0])[:250]:
-                _VISION_QC_CACHE.pop(old[0], None)
-
-
-def _vision_qc_filter(cfg: dict, items: list, query: str, deadline: float,
-                      want: int = 2, rubric: list | None = None) -> list:
-    """配图质检（打分制）：候选图逐张让判定模型打 0~10 分，**只贴分数最高的图**。
-
-    - 打分不是判决：预算内尽量多判几张（并行 2 路），全部判完后比分数。
-      同一 URL 的分数缓存半小时（只缓存解析出的分数，未判定不缓存）。
-    - 出线规则：取最高分，达到 image_qc_min_score 的才贴；最高分并列的
-      都贴（不超过 want 张）。最高分不达标 → 返回空，触发上层重搜下一轮。
-    - 整段受 deadline 约束；**宁可没图，不贴错图**：单张判定失败/超时/
-      回答解析不出一律丢弃，不放行——2026-11-29 实测放行策略把九游攻略
-      数据表当「爱丽丝」贴了出去。
-    - 兜底：一张都没拿到判定（后端挂 / 预算耗尽）→ 未验证直贴前 want 张，
-      配图功能不能因为判定服务挂掉而整体消失。
-    """
-    if not items:
-        return []
-    started = time.time()
-    try:
-        min_score = int(cfg.get("image_qc_min_score") or 6)
-    except (TypeError, ValueError):
-        min_score = 6
-    scored: list = []                           # [(item, score)] 已判定的
-    judged = 0                                  # 拿到明确分数的张数
-    attempted = 0                               # 实际送去判定的张数
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-    futures: list = []                          # [(fut, item)]
-    try:
-        for it in items:
-            if time.time() >= deadline:
-                break
-            cached = _vision_qc_cached(it["url"], rubric)
-            if cached is not None:
-                scored.append((it, int(cached)))
-                judged += 1
-                continue
-            data = it.get("data")
-            if not data:
-                data = _download_image(it["url"], cfg, 8.0,
-                                       referer_of(it["url"]))
-                if data:
-                    it = dict(it, data=data)
-            if not data:
-                continue
-            attempted += 1
-            futures.append((pool.submit(vision_score_image, cfg, data, query,
-                                        rubric), it))
-        # 并行收分：打分线程与主循环的下载同时跑；预算烧完也要把**已经算完**的
-        # 分数捡回来（实测下载串行吃光预算时，直接 break 会把算完的分数全扔掉，
-        # 变成 0/6 有判定 → 兜底直贴未验证的图）。没算完的按未判定丢弃。
-        pending = futures
-        while pending:
-            left = deadline - time.time()
-            wait_s = max(0.05, min(left, 10.0)) if left > 0 else 0.05
-            done, _ = concurrent.futures.wait(
-                [f for f, _ in pending], timeout=wait_s,
-                return_when=concurrent.futures.FIRST_COMPLETED)
-            got = [(f, it) for f, it in pending if f in done]
-            for fut, it in got:
-                try:
-                    score = fut.result(timeout=0)
-                except Exception:               # noqa: BLE001 异常 = 未判定
-                    score = None
-                if score is not None:
-                    judged += 1
-                    _vision_qc_remember(it["url"], score, rubric)
-                    scored.append((it, score))
-            pending = [(f, it) for f, it in pending if f not in done]
-            if not pending or (left <= 0 and not got):
-                break                           # 预算烧完且没有新完成的 → 放弃剩余
-        ok: list = []
-        top = None
-        if scored:
-            top = max(s for _, s in scored)
-            if top >= min_score:
-                ok = [it for it, s in scored if s == top][:want]
-        if (not ok and items and not judged
-                and (attempted or time.time() >= deadline)):
-            # 一张都没拿到判定，且要么真的问过（后端挂）、要么预算被搜索
-            # 阶段烧光：直贴前 N 张——注意「候选没有字节（下载失败）」不算，
-            # 那只是没得判，不该把没验证的图硬贴出去。候选顺序 = 检索相关度。
-            ok = items[:want]
-            top = None
-            print("[配图] 判定后端不可用或预算耗尽（0/%d 张有判定），未验证直贴 %d 张"
-                  % (len(items), len(ok)), flush=True)
-        if scored:
-            detail = " ".join("%s=%d" % (it["url"].rsplit("/", 1)[-1][:24], s)
-                              for it, s in scored)
-            print("[配图] 打分质检：%d 张候选判定 %d 张，最高 %s（阈值 %d）→ 贴 %d 张"
-                  "「%s」（%.1fs）%s"
-                  % (len(items), len(scored),
-                     ("%d 分" % top) if top is not None else "无", min_score,
-                     len(ok), query[:20], time.time() - started,
-                     ("[" + detail + "]") if detail else ""),
-                  flush=True)
-        return ok
-    finally:
-        pool.shutdown(wait=False)
-
-
 def build_user_content(message: str, image_url: str = "") -> list:
     """用户消息内容块：有图时追加 Anthropic image 块（source.type=url）。"""
     content = [{"type": "text", "text": message}]
@@ -2366,10 +2113,6 @@ def provider_type(sp: dict, name: str = "") -> str:
 def provider_label(sp: dict, name: str) -> str:
     """网页上显示的名字：官方来源用 label，其余直接用键名。"""
     return str((sp or {}).get("label") or name)
-
-
-def official_search_enabled(sp: dict, name: str) -> bool:
-    return provider_type(sp, name) == "deepseek"
 
 
 def selectable_providers(cfg: dict) -> list:
