@@ -75,6 +75,8 @@ CONFIG_EXAMPLE = {
     "image_search_max": 2,
     "image_search_timeout": 6,
     "image_query_plan": True,
+    "image_search_budget": 10,
+    "image_blocked_hosts": [],
     "search_default": "deepseek",
     "search_providers": {
         "deepseek": {"type": "deepseek", "label": "官方"},

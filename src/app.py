@@ -109,7 +109,9 @@ DEFAULT_CONFIG = {
     "image_search": "official",
     "image_search_max": 2,         # 单条回答最多补几张
     "image_search_timeout": 6,     # 抓 Bing 图片结果的超时（秒，仅兜底）
-    "image_query_plan": True,      # 查询理解层：LLM 生成检索词 + ACG 判定 + 评分依据
+    "image_query_plan": True,      # 查询理解层：LLM 只把口语改写成检索词 + ACG 判定
+    "image_search_budget": 10,     # 补图整体硬预算（秒）—— 绝不击穿功能机 25 秒
+    "image_blocked_hosts": [],     # 追加的图源黑名单域名（内置壁纸/攻略站已屏蔽）
     # og:image 链路参数：官方检索能一次给出 5~15 个结果页，逐页抓 og:image 再验尺寸。
     "image_og_pages": 6,           # 最多抓几个来源页（按相关度排序取前 N）
     "image_og_timeout": 8,         # 整段预算（官方检索 + 抓页 + 下图）硬上限，秒
@@ -171,7 +173,7 @@ DEFAULT_CONFIG = {
     "vision_max_image_px": 448,  # 送去识图前先缩到这个宽度（省流量、省时间）
     "vision_bridge": False,      # 贴图识图桥开关：True = 贴图先转文字描述再进上下文；
                                  # False（默认）= 贴图以 image 块直接给主模型
-    "image_qc": True,            # 配图质检开关（打分制，判定模型见 qc_backend）
+    "image_qc": False,           # [已弃用] 视觉打分质检；主链路已改确定性过滤，忽略此键
     "image_qc_pool": 3,          # 质检模式候选池 = 最多张数 × 此倍数
     "image_qc_rounds": 2,        # 最多搜几轮：最高分不达标才触发重搜
     "image_qc_timeout": 12,      # 质检 + 重搜的总预算（秒），超了就交现有结果
@@ -1008,23 +1010,27 @@ def image_query(cfg: dict, text: str, history: list | None = None) -> str:
     return ""
 
 
-# —— 查询理解层：语言模型把口语请求变成「检索意图 + 打分依据」——
+# —— 查询理解层：语言模型只把口语改写成「通用搜索引擎的检索词」——
+# 2026-12-04 重写：原先还让模型产 rubric、再让视觉模型按 rubric 打分，
+# 两个模型互相认证——搜索源没命中时照样能把壁纸站图打出 10 分，且耗时 42 秒。
+# 现在模型只负责「改写检索词」这一件它擅长的事；图对不对由搜索源与机械过滤决定。
 _PLAN_CACHE: dict = {}
 _PLAN_TTL = 3600
 _PLAN_LOCK = threading.Lock()
-_PLAN_PROMPT = """你要为一个图片搜索服务准备检索计划。用户想要图片，但说法是口语化的。请输出严格的 JSON（不要代码块、不要解释）：
+_PLAN_PROMPT = """你要为通用图片搜索引擎改写检索词。用户想要图片，但说法是口语化的。请输出严格的 JSON（不要代码块、不要解释）：
 
 {
-  "web_query": "给通用图片搜索引擎的查询语句（英文优先，含关键限定词，不超过 12 个词）",
+  "web_query": "给通用图片搜索引擎的查询语句（英文优先，含全部关键限定词，不超过 12 个词）",
   "acg": true 或 false,
-  "booru_tags": "仅当 acg=true 时给：动漫图站标签串（英文标签，2~4 个，角色名用 角色名_(作品名) 格式）；acg=false 时给空字符串",
-  "rubric": ["评分依据1", "评分依据2", "评分依据3"]
+  "booru_tags": "仅当 acg=true 时给：动漫图站标签串（英文标签，2~4 个，角色名用 角色名_(作品名) 格式）；acg=false 时给空字符串"
 }
 
 规则：
-- web_query 必须保留限定词（机型/颜色/场景/动作/版本等），不要只留实体名；用国际通用拼写与英文，便于搜到真图（例：「来几张帅气歼20」→ "J-20 fighter jet flying"）。
-- acg=true 仅当用户在找动漫/游戏角色、插画、二次元立绘（含角色名、作品名）；照片、实物、动物、新闻、景点一律 false。
-- rubric 写 2~4 条**可观察**的判定标准，说明什么样的图才算符合用户请求、什么常见错图要排除（例如「必须是歼-20 本体，不能是歼-35 或 F-22」「实机或真实建模，不是游戏图标」）。评分依据要能区分相似但错误的对象。
+- web_query 必须保留限定词（机型/颜色/场景/动作/版本/作品名等），不要只留实体名；
+  用国际通用拼写与英文，便于搜到真图（例：「来几张帅气歼20」→ "J-20 fighter jet flying"；
+  「《星塔旅人》魔王的同人图」→ "Stella Sora Maou fanart illustration"）。
+- acg=true 仅当用户在找动漫/游戏角色、插画、二次元立绘（含角色名、作品名）；
+  照片、实物、动物、新闻、景点一律 false。
 
 用户请求：「%s」"""
 
@@ -1070,12 +1076,11 @@ def image_plan(cfg: dict, text: str, history: list | None = None) -> dict:
         wq = str(data.get("web_query") or "").strip()[:180]
         if not wq:
             raise ValueError("web_query 为空")
-        rubric = [str(x).strip()[:120] for x in (data.get("rubric") or [])
-                  if isinstance(x, str) and x.strip()][:4]
         acg = bool(data.get("acg"))
         tags = str(data.get("booru_tags") or "").strip()[:180] if acg else ""
+        # rubric 字段保留为空是为了兼容仍读它的旧代码路径；新链路完全不用它。
         plan = {"web_query": wq, "acg": acg, "booru_tags": tags,
-                "rubric": rubric, "query": raw_query, "fallback": False}
+                "rubric": [], "query": raw_query, "fallback": False}
     except Exception as exc:                    # noqa: BLE001 计划失败不影响配图主流程
         print("[配图] 查询理解失败，退回关键词清洗：%s" % str(exc)[:80],
               flush=True)
@@ -1240,7 +1245,9 @@ def ddgs_image_search(cfg: dict, query: str, limit: int,
                 u = valid_image_url(str(r.get("image") or ""))
                 if not u or u in excl:
                     continue
-                out.append({"url": u, "title": str(r.get("title") or "")[:80]})
+                out.append({"url": u, "title": str(r.get("title") or "")[:80],
+                            "width": r.get("width") or 0,
+                            "height": r.get("height") or 0})
                 if len(out) >= limit:
                     break
     except Exception as exc:                    # noqa: BLE001 图搜失败静默降级
@@ -1372,6 +1379,63 @@ def _og_junk(url: str) -> bool:
     if _OG_QR_RE.search(low):
         return True
     return any(part in low for part in _OG_JUNK_PARTS)
+
+
+# —— 确定性配图过滤（2026-12-04 取代视觉打分）——
+# 视觉模型按语言模型给的 rubric 打分 = 两个模型互相认证：搜索源根本没命中时，
+# 壁纸/攻略图照样打 10 分（实测《星塔旅人》请求贴出 wallpapersafari 的壁纸，
+# 还花 42.8 秒）。现在只做机械、可复现的判断：黑名单站点 / 过小尺寸 /
+# 图标二维码 / URL 去重。图对不对交给搜索源的相关度排序，不再自我认证。
+_IMAGE_BLOCKED_HOSTS = (
+    "wallpapersafari.com",   # 壁纸农场：标题党，图片与查询常无关
+    "9game.cn",              # 九游：技能数值表冒充角色立绘（2026-11-29 实测）
+    "gamersky.com",          # 攻略站：图多为教程截图
+    "ali213.net",
+)
+
+
+def _image_junk(item: dict, cfg: dict | None = None) -> bool:
+    """机械判断这张候选图是否该丢：黑名单域名 / 图标二维码 / 尺寸过小。"""
+    url = str(item.get("url") or "")
+    if not url or _og_junk(url):
+        return True
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return True
+    blocked = set(_IMAGE_BLOCKED_HOSTS)
+    for h in ((cfg or {}).get("image_blocked_hosts") or ()):
+        if str(h).strip():
+            blocked.add(str(h).strip().lower())
+    if any(host == b or host.endswith("." + b) for b in blocked):
+        return True
+    # 图搜源给了尺寸时，过小的基本是缩略图/头像/装饰图
+    try:
+        w = int(item.get("width") or 0)
+        h = int(item.get("height") or 0)
+        if w and h and (w < 200 or h < 140):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
+def deterministic_filter(items: list, cfg: dict | None = None,
+                         exclude: set | None = None, limit: int = 2) -> list:
+    """通用搜索引擎结果的确定性过滤：保序去重 + 机械黑名单，不做模型判定。"""
+    excl = exclude or ()
+    seen, out = set(), []
+    for it in items or []:
+        url = str(it.get("url") or "")
+        if not url or url in seen or url in excl:
+            continue
+        seen.add(url)
+        if _image_junk(it, cfg):
+            continue
+        out.append(it)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _og_has_results(blocks: list | None) -> bool:
@@ -1705,15 +1769,21 @@ def _og_wave(cfg: dict, pages: list, deadline: float) -> list:
 def search_supplementary(cfg: dict, text: str, has_user_image: bool,
                          history: list | None = None,
                          source: str = "", exclude: set | None = None) -> list:
-    """文字提问补图的第一步：只搜不存，返回 [{"url","title"[,"data"]}]。
+    """文字提问补图：只搜不存，返回 [{"url","title"[,"data"]}]。
 
-    必须在调用模型**之前**跑——拿到张数才能告诉模型「末尾会附图」，
-    否则模型会老实回答「爱丽丝不能发图」，然后页面在下面硬贴两张，自相矛盾。
+    2026-12-04 重写（Kenny 批评「模型说模型的、搜索搜搜索的」）：
+    - 语言模型**只负责把口语改写成检索词**（image_plan），不产 rubric、
+      不再让视觉模型按 rubric 打分——那 amounted 两个模型互相认证，
+      搜索源没命中时照样把壁纸站图打出 10 分，且实测耗时 42.8 秒。
+    - **一个检索词贯穿所有图源**：ddgs / safebooru / og / Bing 全用
+      plan["web_query"]，不再各说各话（旧代码 og 用正则词、ddgs 用 LLM 词）。
+    - ddgs 主源：首次失败用原始关键词重试一次；全部源并行，总预算
+      image_search_budget（默认 10 秒）硬顶，绝不击穿功能机 25 秒。
+    - 出图只做**确定性过滤**（黑名单站点 / 尺寸 / 图标 / 去重），
+      搜索结果按相关度排序靠前的优先。
 
-    history 用于延续性指令的实体回退（「重新找图」的搜索对象在上一轮）。
-    source 是本轮选中的搜索来源：只有官方来源才能走「检索 → 来源页 → og:image」。
-    exclude 是**本会话已贴过**的图 URL（调用方从历史记录收集）：
-    不排除的话 og/Bing 缓存会把同一批图原样捞回，用户三次提问拿到同一张错图。
+    history 用于延续性指令的实体回退；source 决定能否走 og；
+    exclude 是本会话已贴过的图 URL。
     """
     if has_user_image:
         return []
@@ -1729,147 +1799,113 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
     if mode not in ("official", "bing"):
         return []
 
-    query = image_query(cfg, text, history)
-    if not query:
+    started = time.time()
+    try:
+        budget = max(3.0, float(cfg.get("image_search_budget") or 10))
+    except (TypeError, ValueError):
+        budget = 10.0
+    deadline = started + budget
+
+    raw_query = image_query(cfg, text, history)
+    if not raw_query:
         return []
-    # 查询理解：一次主模型调用 → 增强检索词 / ACG 判定 / 打分依据。
-    # 开关 image_query_plan 默认开；关闭或失败退回老正则查询。
     plan = image_plan(cfg, text, history) if cfg.get("image_query_plan", True) \
         else _plan_fallback(cfg, text, history)
-    search_query = plan["web_query"] or query
+    # 唯一检索词贯穿所有源；模型改写失败时退回正则清洗词。
+    search_query = (plan["web_query"] or raw_query).strip()
     if not plan["fallback"]:
-        print("[配图] 查询理解：%s → %s（ACG=%s，依据 %d 条）"
-              % (query[:24], search_query[:60], plan["acg"],
-                 len(plan["rubric"])), flush=True)
+        print("[配图] 检索词：%s → %s（ACG=%s）"
+              % (raw_query[:24], search_query[:60], plan["acg"]), flush=True)
 
+    pool_size = max(limit * 3, limit)
     fallback = (mode == "bing") or bool(cfg.get("image_og_bing_fallback", True))
-
-    qc_on = qc_available(cfg) and bool(cfg.get("image_qc", True))
-    if not qc_on:
-        # 不做质检：ddgs 优先（免费快），og 兜底。
-        out = ddgs_image_search(cfg, search_query, limit, excl)
-        if not out and mode != "bing" and og_source_available(cfg, source):
-            try:
-                out = og_image_search(cfg, query, limit, excl)
-            except Exception as exc:            # noqa: BLE001
-                print("[配图] 官方链路异常：%s: %s"
-                      % (type(exc).__name__, str(exc)[:80]), flush=True)
-                out = []
-        if not out and fallback:
-            out = bing_image_search(cfg, query, limit, history, excl)
-        return [it for it in out if it["url"] not in excl]
-
-    # —— 识图质检模式：搜一大池候选，逐张问「是否符合描述」，符合才贴 ——
-    # 池子要大：只搜 2 张、全不合格就等于没图可换。池 = limit × 3。
+    sources = concurrent.futures.ThreadPoolExecutor(max_workers=4)
     try:
-        pool_size = max(limit, limit * int(cfg.get("image_qc_pool") or 3))
-    except (TypeError, ValueError):
-        pool_size = limit * 3
-    try:
-        qc_rounds = max(1, int(cfg.get("image_qc_rounds") or 2))
-    except (TypeError, ValueError):
-        qc_rounds = 2
-    try:
-        qc_budget = float(cfg.get("image_qc_timeout") or 12)
-    except (TypeError, ValueError):
-        qc_budget = 12.0
-    # QC 预算只卡「判定」本身，与搜索阶段分开——搜索（og/Bing/safebooru 标签
-    # 翻译）有自己的超时；混在一个 deadline 里时，搜索一慢质检就一张都判不了
-    # （实测 0.0s 判 6 张 → 兜底直贴了未验证的图）。
-    started_all = time.time()
-
-    def _search_once(excl: set) -> list:
-        """跑一轮检索：ddgs 为主、ACG 时加 safebooru，og 兜底，全部并行。
-
-        - 通用请求：ddgs（免费图搜，实测 0.8s）+ og（来源页），不再默认抓 Bing。
-        - ACG 请求（LLM 判定）：safebooru 标签图 + ddgs 加 ACG 限定词，两条独立路径。
-        - Bing 爬虫只在上面两路都空时才兜底（官方 API 已退役，维护价值低）。
-        """
-        ddgs_out: list = []
-        og: list = []
-        bing: list = []
-        booru: list = []
-        sources = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        # 主源：ddgs 免费免 Key。超时/失败后用原始中文词再试一次
+        # （LLM 英文词偶尔搜空，中文原词反而命中）。
         fut_ddgs = sources.submit(ddgs_image_search, cfg, search_query,
                                   pool_size, excl)
-        # ACG 第二路径：同一 ddgs 引擎加动漫限定词，与通用查询互不依赖
-        acg_query = ("%s anime illustration wallpaper" % search_query
+        acg_query = ("%s anime illustration" % search_query
                      if plan["acg"] else "")
         fut_acg = sources.submit(ddgs_image_search, cfg, acg_query,
-                                 pool_size, excl) if plan["acg"] else None
-        # safebooru 仅服务 ACG 请求；LLM 给的标签经标签索引验证后才用
+                                 pool_size, excl) if acg_query else None
         fut_booru = None
         if plan["acg"]:
             booru_cfg = dict(cfg)
             if plan["booru_tags"]:
                 booru_cfg["_booru_tags_override"] = plan["booru_tags"]
             fut_booru = sources.submit(safebooru_candidates, booru_cfg,
-                                       plan["booru_tags"] or query, 4)
+                                       plan["booru_tags"] or raw_query, 4)
         fut_og = None
-        # ACG 请求的来源页 og:image 实测 0 命中、白等 5.5 秒，直接跳过；
-        # safebooru + ddgs 动漫限定词两路已覆盖。
+        # ACG 的来源页 og 实测 0 命中、白等 5 秒，跳过；ddgs + safebooru 已覆盖。
         if not plan["acg"] and mode != "bing" and og_source_available(cfg, source):
-            fut_og = sources.submit(og_image_search, cfg, query, pool_size, excl)
+            fut_og = sources.submit(og_image_search, cfg, search_query,
+                                    pool_size, excl)
+
+        ddgs_out: list = []
+        booru: list = []
+        og: list = []
         try:
-            ddgs_out = fut_ddgs.result(timeout=4) or []
-        except Exception as exc:                # noqa: BLE001
-            print("[配图] ddgs 链路异常：%s: %s"
-                  % (type(exc).__name__, str(exc)[:70]), flush=True)
+            ddgs_out = fut_ddgs.result(timeout=min(3.0, max(0.5, deadline - time.time()))) or []
+        except Exception as exc:                 # noqa: BLE001
+            print("[配图] ddgs 主源异常：%s: %s，改用原词重试"
+                  % (type(exc).__name__, str(exc)[:60]), flush=True)
+            # 重试也必须走线程池 + 限时：同步重试曾把 10 秒预算吃光，
+            # 这正是「一直加载」的真凶（实测 ddgs 抖动时总耗时 42.8 秒）。
+            if raw_query and raw_query != search_query:
+                fut_retry = sources.submit(ddgs_image_search, cfg, raw_query,
+                                           pool_size, excl)
+                try:
+                    ddgs_out = fut_retry.result(
+                        timeout=min(3.0, max(0.5, deadline - time.time()))) or []
+                except Exception:                # noqa: BLE001
+                    ddgs_out = []
         if fut_acg is not None:
             try:
-                ddgs_out += fut_acg.result(timeout=4) or []
-            except Exception:                   # noqa: BLE001 ACG 补充失败不影响主源
+                ddgs_out += fut_acg.result(timeout=min(3.0, max(0.5, deadline - time.time()))) or []
+            except Exception:                     # noqa: BLE001 补充源失败不影响主源
                 pass
         if fut_booru is not None:
             try:
-                booru = fut_booru.result(timeout=9) or []
-            except Exception as exc:            # noqa: BLE001
-                print("[配图] safebooru 链路异常：%s: %s"
-                      % (type(exc).__name__, str(exc)[:70]), flush=True)
+                booru = fut_booru.result(timeout=min(6.0, max(0.5, deadline - time.time()))) or []
+            except Exception as exc:              # noqa: BLE001
+                print("[配图] safebooru 异常：%s: %s"
+                      % (type(exc).__name__, str(exc)[:60]), flush=True)
         if fut_og is not None:
             try:
-                og = fut_og.result(timeout=_og_budget(cfg)) or []
-            except Exception as exc:            # noqa: BLE001
-                print("[配图] 官方链路异常：%s: %s"
-                      % (type(exc).__name__, str(exc)[:80]), flush=True)
-        sources.shutdown(wait=False)
-        if not ddgs_out and not og and not booru and fallback:
-            bing = bing_image_search(
-                dict(cfg, image_search_timeout=_og_budget(cfg)),
-                query, pool_size, history, excl)
-        if not ddgs_out and not og and not booru and not bing:
-            print("[配图] 所有来源都没有可用图，查询：%s" % query[:30],
-                  flush=True)
-        seen, merged = set(), []
-        for it in ddgs_out + booru + og + bing:  # ddgs 实测最准，booru 标签常串角色
-            if it["url"] not in seen and it["url"] not in excl:
-                seen.add(it["url"])
-                merged.append(it)
-        return merged[:pool_size]
+                og = fut_og.result(timeout=min(_og_budget(cfg),
+                                               max(0.5, deadline - time.time()))) or []
+            except Exception as exc:              # noqa: BLE001
+                print("[配图] og 链路异常：%s: %s"
+                      % (type(exc).__name__, str(exc)[:60]), flush=True)
 
-    tried: set = set(excl)                      # 本会话已贴过的 + 本轮试过的
-    for attempt in range(1, qc_rounds + 1):
-        batch = [it for it in _search_once(tried) if it["url"] not in tried]
-        if not batch:
-            break
-        # 每轮质检独立预算（image_qc_timeout）；整体再卡一道硬上限
-        # （质检预算 + 10 秒搜索余量），保证 /send 不超功能机的 25 秒硬超时。
-        deadline = min(time.time() + qc_budget,
-                       started_all + qc_budget + 6)
-        # 质检单张压到 8 秒：判定模型偶发抖动时不能拖死 /send
-        kept = _vision_qc_filter(dict(cfg, vision_timeout=8), batch, query,
-                                 deadline, want=limit, rubric=plan["rubric"])
-        if kept:
-            if attempt > 1:
-                print("[配图] 质检第 %d 轮找到合格图 %d 张" % (attempt, len(kept)),
-                      flush=True)
-            return kept[:limit]
-        tried |= {it["url"] for it in batch}
-        if time.time() >= deadline:
-            break
-        print("[配图] 质检第 %d 轮 %d 张全不合格，重搜（排除已试 %d 个）"
-              % (attempt, len(batch), len(tried)), flush=True)
-    return []                                   # 宁可没图，不贴不符合描述的图
+        merged: list = []
+        for it in ddgs_out + booru + og:          # ddgs 相关度排序最前
+            if it not in merged:
+                merged.append(it)
+
+        # Bing 只在上面全空时兜底，且受剩余预算约束。
+        if not merged and fallback and time.time() < deadline:
+            try:
+                merged = bing_image_search(
+                    dict(cfg, image_search_timeout=max(1.0, deadline - time.time())),
+                    search_query, pool_size, history, excl)
+            except Exception as exc:              # noqa: BLE001
+                print("[配图] Bing 兜底异常：%s: %s"
+                      % (type(exc).__name__, str(exc)[:60]), flush=True)
+                merged = []
+
+        kept = deterministic_filter(merged, cfg, excl, limit)
+        if not kept:
+            print("[配图] 确定性过滤后无可用图，查询：%s（%.1fs）"
+                  % (search_query[:30], time.time() - started), flush=True)
+        else:
+            print("[配图] 出图 %d 张「%s」（%.1fs）"
+                  % (len(kept), search_query[:24], time.time() - started),
+                  flush=True)
+        return kept
+    finally:
+        sources.shutdown(wait=False)              # 不等待超时线程，主流程立即返回
 
 
 def attach_images(cfg: dict, items: list) -> list:
@@ -3516,12 +3552,11 @@ def main() -> int:
         img_desc = "开（最多 %d 张，缩到 %s px）" % (img_max, cfg.get("image_thumb_px"))
     else:
         img_desc = "开但未装 Pillow，只能直跳原图（可能显示为色块）"
-    print("  配图： %s" % img_desc)
+    print("  配图： %s；补图=通用搜索引擎 + 确定性过滤（黑名单/尺寸/去重）" % img_desc)
     if vision_ready(cfg):
-        qc = "打分质检开（只贴最高分）" if cfg.get("image_qc", True) else "质检关"
         bridge = ("贴图默认走桥（页面可切）" if cfg.get("vision_bridge")
                   else "贴图默认走主模型多模态（页面可切桥）")
-        print("  识图： %s / %s / %s" % (cfg.get("vision_model"), bridge, qc))
+        print("  识图桥： %s / %s" % (cfg.get("vision_model"), bridge))
     else:
         print("  识图： 未配置（贴图走主模型多模态，配图不质检）")
     # 文字提问补图走哪条链路——出图不对时先看这一行

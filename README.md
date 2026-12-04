@@ -93,7 +93,9 @@ NokiaWeb 服务已启动
 | `image_search` | `official` | 文字提问出图模式：`official`=ddgs 图搜主源 + og 兜底、`bing`=Bing 兜底、`off`=关闭 |
 | `image_search_max` | `2` | 文字提问最多补几张图 |
 | `image_search_timeout` | `6` | 抓 Bing 图片结果的超时（秒，仅兜底路径） |
-| `image_query_plan` | `true` | 查询理解层：主模型把口语请求变成英文检索词 + ACG 判定 + 评分依据（失败自动退回正则清洗） |
+| `image_query_plan` | `true` | 查询理解层：主模型只把口语改写成英文检索词 + ACG 判定（失败自动退回正则清洗） |
+| `image_search_budget` | `10` | 补图整体硬预算（秒），ddgs/og/safebooru 全源共用，保证不超功能机 25 秒 |
+| `image_blocked_hosts` | `[]` | 追加图源黑名单域名；内置已屏蔽壁纸农场/攻略站 |
 | `image_og_pages` | `6` | `official` 链路最多抓几个来源页 |
 | `image_og_timeout` | `8` | `official` 整段预算（检索+抓页+下图）硬上限，秒 |
 | `image_og_search_timeout` | `8` | `official` 那一次官方检索请求的超时（秒） |
@@ -104,16 +106,12 @@ NokiaWeb 服务已启动
 | `image_thumb_px` | `220` | 缩略图宽度，对齐页面 `<img width="220">` |
 | `image_fetch_timeout` | `5` | 下载原图的超时（秒），失败退回 302 原图 |
 | `vision_api_url` | 智谱 `paas/v4` | 识图模型 API 地址（OpenAI 兼容） |
-| `vision_model` | `glm-4.6v-flash` | 识图模型；负责配图质检，开 `vision_bridge` 时也负责贴图转描述 |
+| `vision_model` | `glm-4.6v-flash` | 识图桥模型；开 `vision_bridge` 时负责贴图转描述（配图质检已不再用它） |
 | `vision_api_key` | `""` | 识图模型 Key；留空 = 不启用识图（发布包里必须为空，首次部署手填） |
 | `vision_timeout` | `15` | 单次识图调用超时（秒） |
 | `vision_max_image_px` | `448` | 送去识图前先缩到这个宽度 |
 | `vision_bridge` | `false` | 贴图识图桥默认值：true = 默认走桥；false（默认）= 默认原生。页面「识图」切换条（Cookie）优先于此值 |
-| `image_qc` | `true` | 配图质检开关（打分制，判定模型 `qc_backend` 默认主模型，不需要识图 Key） |
-| `image_qc_pool` | `3` | 质检模式候选池 = 最多张数 × 此倍数 |
-| `image_qc_rounds` | `2` | 最多搜几轮：最高分不达标才触发重搜 |
-| `image_qc_timeout` | `12` | 质检 + 重搜的总预算（秒） |
-| `image_qc_min_score` | `6` | 打分制质检：候选图打 0~10 分，最高分低于此值视为全部不合格 |
+| `image_qc` | `false` | **已弃用**：视觉打分质检。主链路已改确定性过滤，此键仅为兼容旧配置保留 |
 | `qc_backend` | `deepseek` | 质检判定模型：`deepseek` = 主模型原生多模态（默认，已付费稳定）；`vision` = 识图模型（免费但限流重） |
 | `search_default` | `deepseek` | 默认搜索来源（`search_providers` 里的键）。官方不额外计费，所以默认用它 |
 | `search_providers` | 见下 | 多个搜索来源（对象）：键是内部名（也用于网页上的 `?src=` 切换），值为 `type`/`label`/`base_url`/`api_key`/`model`/`timeout_s`/... 内置 `deepseek`（官方，无需搜索 Key）、`tavily`、`exa` |
@@ -139,23 +137,28 @@ Opera Mini 4.4 没有文件上传，所以「贴图」是**图片链接**，不�
 - 页面通过 `/i/<16位ID>` 显示：服务端缩到 220px 再下发，`?full=1` 才是原图的 302。
 - 链接上限 2048 字符；JPEG/PNG/GIF/WebP；原图防盗链或已失效时页面可能显示不出来。
 
-### 配图质检（语言模型给依据 + 打分制裁判，只贴最高分）
+### 文字补图链路（通用搜索引擎直接贴图）
 
-`image_qc` 开启时，**文字提问补图**多一道打分质检（判定模型 `qc_backend` 默认是**主模型 DeepSeek 原生多模态**——已付费、稳定、无免费档限流；质检与 `vision_bridge` 无关）：
+1. **查询改写**：`image_query_plan` 开启时，主模型一次调用把口语请求改写成
+   `web_query`（保留限定词的检索词）+ `acg`（是否二次元）+ `booru_tags`。
+   模型**只做这一件事**——不再产「评分依据」，不再让视觉模型按依据打分
+   （那等于两个模型互相认证：搜索源没命中时壁纸图照样能打 10 分）。
+2. **一个检索词贯穿所有图源**：`web_query` 同时交给 ddgs 图片搜索、
+   safebooru（ACG 时）、og 来源页、Bing 兜底；不再出现「模型说一套、搜索搜另一套」。
+3. **检索**：通用请求 = ddgs（免费免 Key，主源）+ og（兜底）；
+   ACG 请求 = ddgs 动漫限定词 + safebooru 标签图两路并行。
+   ddgs 首次超时/失败会**限时**用原始中文词重试一次；
+   全部子调用跑在线程池里，任何一个卡住都不会拖死主流程。
+4. **确定性过滤**（机械、可复现，不做模型判定）：
+   黑名单站点（wallpapersafari 壁纸农场、9game 攻略站等，可用
+   `image_blocked_hosts` 追加）→ 站点图标/二维码 → 尺寸过小（<200×140）
+   → URL 去重 → 按搜索相关度排序取前 `image_search_max` 张。
+5. **预算**：`image_search_budget`（默认 10 秒）是整段补图的硬 deadline，
+   2026-12-04 实测从原来 42.8 秒降到 4~7 秒，稳稳在功能机 25 秒硬超时内。
 
-1. 先按老流程搜出一大池候选（最多张数 × `image_qc_pool`，**safebooru（动漫标签图站）与 og、Bing 合并去重**——ACG 角色立绘主要靠它，中文查询由主模型翻译成英文标签并逐个验证存在）；
-2. **查询理解**：`image_query_plan` 开启时，先让主模型把用户口语变成结构化计划——`web_query`（保留限定词的英文检索词）、`acg`（是否二次元）、`booru_tags`、`rubric`（2~4 条可观察的评分依据）。通用图搜/ACG 图搜与打分都用它，失败退回老正则清洗；
-3. **分源检索**：通用请求 = ddgs 图片搜索 + og 兜底；ACG 请求 = ddgs 动漫限定词 + safebooru 标签图（两条独立路径并行）。Bing 爬虫降级为最后兜底（微软官方图片 API 已退役）；
-4. **打分制**：预算内把候选尽量都问一遍，判定模型按评分依据给每张图打 0~10 分——主体正确先给 7 分基础，逐条符合加分，相似但错误的对象（如歼-35 当歼-20）给 3~5 分，表格/数值表/攻略图/聊天截图一律 0 分；
-5. **只贴分数最高的图**：最高分并列的都贴（不超过 `image_search_max` 张），低一分的也不贴；
-   最高分低于 `image_qc_min_score`（默认 6）→ 本轮全部不合格 → **重搜**
-   （排除本轮已试的 URL，`image_qc_rounds` 轮封顶）；两轮都不达标就**不贴图**
-   ——宁可没图，不贴「魔王泳装搜出印度教游行」那种错图；
-6. 分数按 URL + 评分依据缓存半小时（同一张图对不同依据分数会不同）；判定全部失败（后端挂掉/
-   预算耗尽）时**未验证直贴前 N 张**兜底——保证有图，优先于宁缺毋滥。
-   QC 预算（`image_qc_timeout`）只卡判定阶段，与搜索阶段分开计时；
-7. 质检 + 重搜的总预算由 `image_qc_timeout`（默认 12 秒）卡死，单张判定等待再封 10 秒，
-   保证 `/send` 不超功能机的 25 秒硬超时。
+旧的打分质检（`image_qc` / `image_qc_pool` / `image_qc_rounds` /
+`image_qc_timeout` / `image_qc_min_score` / `qc_backend`）已整体下线，
+相关函数保留在代码里但主链路不再调用。
 
 ### 搜索结果配图（官方以图搜图）
 

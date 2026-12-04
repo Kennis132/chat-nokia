@@ -962,55 +962,45 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual([it["url"] for it in out], [new_url],
                          "已贴过的 URL 必须被排除，不能原样捞回")
 
-    def test_search_supplementary_qc_retries_next_round(self):
-        """第一轮候选全不合格 → 触发重搜（排除已试 URL）→ 第二轮合格才贴。"""
+    def test_search_supplementary_uses_one_query_everywhere(self):
+        """新链路：LLM 检索词贯穿 ddgs/safebooru/og，不再各源各词。"""
         cfg = self._vision_cfg()
         cfg["image_search"] = "bing"
         cfg["image_search_max"] = 2
-        cfg["image_qc_rounds"] = 2
-        cfg["image_query_plan"] = False
-        round1 = [{"url": "https://a.com/bad1.jpg", "title": "t"},
-                  {"url": "https://a.com/bad2.jpg", "title": "t"}]
-        round2 = [{"url": "https://a.com/good.jpg", "title": "t",
-                   "data": b"img"}]
+        cfg["image_query_plan"] = True
+        plan = {"web_query": "Pomeranian dog in snow", "acg": False,
+                "booru_tags": "", "rubric": [], "query": "柴犬",
+                "fallback": False}
         seen: list = []
+        with mock.patch.object(app, "image_plan", return_value=plan), \
+             mock.patch.object(app, "ddgs_image_search",
+                               side_effect=lambda c, q, n, e: (
+                                   seen.append("ddgs:" + q) or
+                                   [{"url": "https://a.com/1.jpg", "title": "t"}])), \
+             mock.patch.object(app, "wants_images", return_value=True):
+            out = app.search_supplementary(cfg, "雪地里的柴犬照片", False, [])
+        self.assertEqual(out[0]["url"], "https://a.com/1.jpg")
+        self.assertEqual(seen, ["ddgs:Pomeranian dog in snow"],
+                         "搜索必须用语言模型给的检索词，不能退回正则词")
 
-        def fake_bing(cfg_, query, limit, history=None, exclude=None):
-            seen.append(set(exclude or ()))
-            return round2 if seen[-1] else round1
-
-        app._OG_CACHE.clear()
-        with mock.patch.object(app, "ddgs_image_search", return_value=[]), \
-             mock.patch.object(app, "bing_image_search", side_effect=fake_bing), \
-             mock.patch.object(app, "_download_image", return_value=None), \
-             mock.patch.object(app, "wants_images", return_value=True), \
-             mock.patch.object(app, "image_query", return_value="柴犬"), \
-             mock.patch.object(app, "vision_score_image",
-                               side_effect=lambda c, d, q: 9 if d == b"img" else 2):
-            out = app.search_supplementary(cfg, "来几张柴犬的图片", False, [])
-        self.assertEqual([it["url"] for it in out], ["https://a.com/good.jpg"])
-        self.assertEqual(seen[0], set(), "第一轮不带排除")
-        self.assertEqual(seen[1], {it["url"] for it in round1},
-                         "第二轮必须排除第一轮不合格的 URL")
-
-    def test_search_supplementary_qc_all_rejected_returns_empty(self):
-        """两轮都全不合格：宁可没图，不贴不符合描述的图。"""
-        cfg = self._vision_cfg()
-        cfg["image_search"] = "bing"
-        cfg["image_search_max"] = 2
-        cfg["image_qc_rounds"] = 2
-
-        def fake_bing(cfg_, query, limit, history=None, exclude=None):
-            return [{"url": "https://a.com/x%d.jpg" % len(exclude or ()),
-                     "title": "t"}]
-
-        app._OG_CACHE.clear()
-        with mock.patch.object(app, "bing_image_search", side_effect=fake_bing), \
-             mock.patch.object(app, "wants_images", return_value=True), \
-             mock.patch.object(app, "image_query", return_value="柴犬"), \
-             mock.patch.object(app, "vision_score_image", return_value=1):
-            out = app.search_supplementary(cfg, "来几张柴犬的图片", False, [])
-        self.assertEqual(out, [])
+    def test_deterministic_filter_blocks_junk(self):
+        """确定性过滤：黑名单站点 / 图标 / 过小尺寸 / 重复，全部机械判断。"""
+        cfg = base_cfg("deepseek")
+        items = [
+            {"url": "https://cdn.wallpapersafari.com/38/9/xolqng.jpg", "title": "a"},
+            {"url": "https://a.9game.cn/bilandangan/1.html", "title": "b"},
+            {"url": "https://x.com/favicon.ico", "title": "c"},
+            {"url": "https://x.com/tiny.jpg", "title": "d", "width": 120, "height": 90},
+            {"url": "https://good.com/a.jpg", "title": "ok", "width": 800, "height": 600},
+            {"url": "https://good.com/a.jpg", "title": "dup", "width": 800, "height": 600},
+            {"url": "https://good.com/b.jpg", "title": "ok2"},
+        ]
+        kept = app.deterministic_filter(items, cfg, set(), 5)
+        self.assertEqual([it["url"] for it in kept],
+                         ["https://good.com/a.jpg", "https://good.com/b.jpg"])
+        # 自定义黑名单（配置项可追加）
+        cfg["image_blocked_hosts"] = ["good.com"]
+        self.assertEqual(app.deterministic_filter(items, cfg, set(), 5), [])
 
     def test_transcript_injects_image_desc(self):
         """识图桥的图片描述只在 transcript 里拼给模型，原样回放其他记录。"""
@@ -1091,7 +1081,7 @@ class FeatureTests(unittest.TestCase):
 
     # ------------------------------------------------ 查询理解层 + LLM 评分依据
     def test_image_plan_parses_acg_and_rubric(self):
-        """LLM 计划：口语 → 英文检索词 + ACG 判定 + 标签 + 评分依据；缓存不重问。"""
+        """LLM 只产检索词 + ACG 判定 + 标签；不产 rubric；缓存不重问。"""
         cfg = base_cfg("deepseek")
         app._PLAN_CACHE.clear()
         answer = json.dumps({"web_query": "Arisu Tendo Blue Archive art",
@@ -1104,7 +1094,7 @@ class FeatureTests(unittest.TestCase):
             plan = app.image_plan(cfg, "天童爱丽丝的立绘", [])
             self.assertTrue(plan["acg"])
             self.assertEqual(plan["web_query"], "Arisu Tendo Blue Archive art")
-            self.assertEqual(len(plan["rubric"]), 2)
+            self.assertEqual(plan["rubric"], [], "查询理解层不再产打分依据")
             self.assertFalse(plan["fallback"])
             plan2 = app.image_plan(cfg, "天童爱丽丝的立绘", [])
             self.assertEqual(plan2, plan)
@@ -1170,7 +1160,7 @@ class FeatureTests(unittest.TestCase):
              mock.patch.object(app, "wants_images", return_value=True), \
              mock.patch.object(app, "image_query", return_value="天童爱丽丝"):
             out = app.search_supplementary(cfg, "天童爱丽丝的立绘", False, [])
-        self.assertIn("Arisu Tendo art anime illustration wallpaper", calls)
+        self.assertIn("Arisu Tendo art anime illustration", calls)
         self.assertIn("booru:aris_(blue_archive) solo", calls)
         self.assertTrue(any("ddgs" in it["url"] for it in out))
         self.assertTrue(any("booru" in it["url"] for it in out))
