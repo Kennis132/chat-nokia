@@ -95,7 +95,10 @@ NokiaWeb 服务已启动
 | `image_search_timeout` | `6` | 抓 Bing 图片结果的超时（秒，仅兜底路径） |
 | `image_query_plan` | `true` | 查询理解层：主模型只把口语改写成英文检索词 + ACG 判定（失败自动退回正则清洗） |
 | `image_search_budget` | `10` | 补图整体硬预算（秒），ddgs/og/safebooru 全源共用，保证不超功能机 25 秒 |
-| `image_blocked_hosts` | `[]` | 追加图源黑名单域名；内置已屏蔽壁纸农场/攻略站 |
+| `image_ddgs_backend` | `bing` | ddgs 图搜后端：`bing` / `duckduckgo` / `auto`。本机实测 DuckDuckGo 直连必超时（5 秒白等），`auto` 又会因任一引擎失败整单抛错，**默认必须 bing** |
+| `image_ddgs_timeout` | `4` | 单个 ddgs 后端超时（秒），超了立刻降级，不拖住主流程 |
+| `image_safebooru_timeout` | `2.5` | safebooru 等待上限（秒）；实测它要 20 秒才响应，只当最后的补充 |
+| `image_blocked_hosts` | `[]` | 追加图源黑名单域名；内置已屏蔽壁纸农场/壁纸站/攻略站 |
 | `image_search_api` | 见下 | 可选 Parallel Images API（`provider` / `api_key` / `mode` / `timeout` / `max_results`）；`provider=parallel` 且填 Key 才启用，留空自动跳过 |
 | `image_og_pages` | `6` | `official` 链路最多抓几个来源页 |
 | `image_og_timeout` | `8` | `official` 整段预算（检索+抓页+下图）硬上限，秒 |
@@ -145,17 +148,22 @@ Opera Mini 4.4 没有文件上传，所以「贴图」是**图片链接**，不�
    闸门直接判废、回退到锚定词。缓存键是「锚点 + 当前句」，不同会话的同一句不会串。
 2. **多候选贯穿所有图源**：这组检索词同时交给 ddgs（前两条并行）、safebooru（ACG 时）、
    og 来源页、Bing 兜底和可选的 Parallel Images API；不再出现「模型说一套、搜索搜另一套」。
-3. **检索与融合**：通用请求 = ddgs（免费免 Key，主源）+ og（兜底）；
-   ACG 请求 = ddgs 动漫限定词 + safebooru 标签图两路并行。
+3. **检索与融合**：通用请求 = ddgs（免费免 Key，**显式 `bing` 后端**）+ og 兜底；
+   ACG 请求 = ddgs 动漫限定词 + safebooru 标签图。
    ddgs 首次超时/失败会**限时**用原始中文词重试一次；
    各源按自身相关度排名，用 **RRF**（Reciprocal Rank Fusion）融合，多源都命中的图排前面。
+   **主源够图就早退**：ddgs 拿到足够候选后立刻出图，不再等 og/safebooru
+   （2026-12-04 实测把补图段从 8~10 秒压到 1.4~1.7 秒）。
    全部子调用跑在线程池里，任何一个卡住都不会拖死主流程。
 4. **确定性过滤**（机械、可复现，不做模型判定）：
-   黑名单站点（wallpapersafari 壁纸农场、9game 攻略站等，可用
+   黑名单站点（壁纸农场 + wallpaperaccess/hdqwalls 等壁纸站 + 攻略站，可用
    `image_blocked_hosts` 追加）→ 站点图标/二维码 → 尺寸过小（<200×140）
-   → URL 去重 → 按搜索相关度排序取前 `image_search_max` 张。
-5. **预算**：`image_search_budget`（默认 10 秒）是整段补图的硬 deadline，
-   2026-12-04 实测从原来 42.8 秒降到 4~7 秒，稳稳在功能机 25 秒硬超时内。
+   → 标题命中实体的优先（`_relevance_rank`，纯字符串匹配）→ URL 去重
+   → 取前 `image_search_max` 张。**水印图库不拉黑**（699pic/freepik 等）：
+   通用查询的前几张常全来自这些站，拉黑会直接 0 图。
+5. **预算**：`image_search_budget`（默认 10 秒）是整段补图的硬 deadline。
+   2026-12-04 二次优化后实测：搜图段 1.4~1.7 秒、端到端 2.4~5.4 秒，
+   此前是 8~10 秒（42.8 秒那次是 ddgs 同步重试吃光预算）。
 6. **可选付费图搜（Parallel Images API）**：`image_search_api.provider` 设为 `parallel`
    且填好 `api_key` 才启用；`objective` 用用户原话 + 锚定实体做消歧，`mode=fast`
    约 1 秒、$1/千次（新账号每月有免费额度）。不配置就自动跳过，不消耗额度。
@@ -374,6 +382,24 @@ tail -f data/service.log                                           # 看日志�
   探活用的是普通 socket：Windows 上 `ThreadingHTTPServer` 带 `SO_REUSEADDR`，
   它的语义是「抢占」，两个进程能绑同一端口。
 - 开机自启：把 `start-service.bat` 的快捷方式丢进 `shell:startup` 即可。
+
+**看门狗（服务静默掉线自动恢复）**
+
+2026-12-04 服务两次无声消失：日志最后一条还是正常的 200，没有 traceback，
+WMI 常驻也挡不住（只能防「随命令被带走」，防不了被系统/安全软件回收）。
+
+```bash
+python tools/watchdog.py --detach      # 常驻，每 60 秒 HTTP 探活一次
+python tools/watchdog.py --once        # 只查一次，不通就拉起，适合手工排查
+python tools/watchdog.py --stop        # 停看门狗
+tail -f data/watchdog.log
+```
+
+- 判据是 **HTTP 探活**（2xx/3xx），不是进程是否存在——进程活着但端口不响应
+  同样是故障，这正是「手机一直加载」的形态。
+- 连失两次才重启，重启前再确认一次，避免抖动导致双开。
+- **注意**：看门狗开着时，`run_service.py --stop` 停掉的服务约 2 分钟后会被拉回来；
+  要彻底停，先 `watchdog.py --stop`。
 
 > **`deploy/watchdog.ps1` 是原作者遗留脚本，别直接装**。里面的路径
 > （`C:\Users\user\.openclaw\...`、Python 313-32）和端口（3585）都是他机器的，

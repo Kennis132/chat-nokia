@@ -1091,6 +1091,78 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(len(merged), 3)
         self.assertEqual(merged[0]["url"], "https://a.com/2.jpg")
 
+    def test_ddgs_uses_explicit_bing_backend(self):
+        """ddgs 必须显式传 bing 后端：本机 DuckDuckGo 直连必超时，auto 会白等 5 秒。"""
+        cfg = base_cfg("deepseek")
+        calls: list = []
+
+        class _FakeDDGS:
+            def __init__(self, proxy=None, timeout=None):
+                calls.append({"proxy": proxy, "timeout": timeout})
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def images(self, query, **kw):
+                calls.append(dict(kw, query=query))
+                return [{"image": "https://a.com/1.jpg", "title": "cat",
+                         "width": 800, "height": 600}]
+
+        with mock.patch("ddgs.DDGS", _FakeDDGS):
+            out = app.ddgs_image_search(cfg, "cat", 2)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(calls[0]["timeout"], 4, "超时必须交给 DDGS 构造器")
+        self.assertEqual(calls[1]["backend"], "bing", "默认后端必须是 bing")
+        self.assertEqual(app.ddgs_image_search(cfg, "", 2), [])
+
+    def test_relevance_rank_prefers_title_hits(self):
+        """标题命中检索词的候选提前，保持稳定排序（不引入模型判定）。"""
+        items = [{"url": "u1", "title": "wallpaper download"},
+                 {"url": "u2", "title": "J-20 fighter jet taking off"},
+                 {"url": "u3", "title": "airshow"}]
+        ranked = app._relevance_rank(items, "J-20 fighter jet")
+        self.assertEqual([i["url"] for i in ranked], ["u2", "u1", "u3"])
+        self.assertEqual(app._relevance_rank([], "x"), [])
+
+    def test_wallpaper_hosts_blocked_watermark_libs_kept(self):
+        """壁纸站拉黑；水印图库必须保留，否则通用查询会 0 图。"""
+        cfg = base_cfg("deepseek")
+        items = [
+            {"url": "https://wallpaperaccess.com/full/1.jpg", "title": "a"},
+            {"url": "https://images.hdqwalls.com/1.jpg", "title": "b"},
+            {"url": "https://imgs.699pic.com/1.jpg", "title": "c"},
+        ]
+        kept = app.deterministic_filter(items, cfg, set(), 5)
+        self.assertEqual([it["url"] for it in kept],
+                         ["https://imgs.699pic.com/1.jpg"])
+
+    def test_early_exit_skips_supplementary_sources(self):
+        """主源够图就立刻返回，不再等 og/safebooru（后者实测 20 秒）。"""
+        cfg = self._vision_cfg()
+        cfg["image_search"] = "bing"
+        cfg["image_query_plan"] = False
+        cfg["image_search_max"] = 2
+
+        def _boom(*a, **k):
+            raise AssertionError("够图后不应再调用慢速补充源")
+
+        with mock.patch.object(app, "wants_images", return_value=True), \
+             mock.patch.object(app, "image_query", return_value="柴犬"), \
+             mock.patch.object(app, "ddgs_image_search", return_value=[
+                 {"url": "https://a.com/1.jpg", "title": "柴犬",
+                  "width": 800, "height": 600},
+                 {"url": "https://a.com/2.jpg", "title": "柴犬",
+                  "width": 800, "height": 600}]), \
+             mock.patch.object(app, "og_image_search", side_effect=_boom), \
+             mock.patch.object(app, "bing_image_search", side_effect=_boom), \
+             mock.patch.object(app, "safebooru_candidates", side_effect=_boom):
+            out = app.search_supplementary(cfg, "柴犬的图片", False, [])
+        self.assertEqual([it["url"] for it in out],
+                         ["https://a.com/1.jpg", "https://a.com/2.jpg"])
+
     def test_parallel_image_search_off_by_default(self):
         """没配 provider/key 时零调用，不消耗额度。"""
         self.assertEqual(

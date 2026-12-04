@@ -144,17 +144,20 @@ def _cmd_quote(part: str) -> str:
     return '"' + part.replace('"', '\\"') + '"'
 
 
-def _spawn_wmi(argv: list) -> int:
+def _spawn_wmi(argv: list, script: str | None = None) -> int:
     """用 WMI 创建进程：父进程变成 WmiPrvSE.exe，彻底脱离调用者的进程树。
 
     为什么不能只靠 DETACHED_PROCESS：实测在这台机器上，Popen 拉起的子进程
     会在发起命令结束的那一刻被一起带走（2026-11-29 服务掉线、手机 502，
     根因就是它）。WMI 创建的进程没有这个问题——quick_tunnel / news-nokia
     均已验证。返回子 PID（0 = 创建失败）。
+
+    script：要拉起的脚本，默认本文件。看门狗复用本函数时必须显式传入，
+    否则会把 watchdog 的参数交给 run_service 解析，直接 argparse 退出。
     """
     if os.name != "nt":
         return 0
-    cmd = [sys.executable, str(pathlib.Path(__file__).resolve())] + argv
+    cmd = [sys.executable, str(pathlib.Path(script or __file__).resolve())] + argv
     line = " ".join(_cmd_quote(part) for part in cmd)
     script = ("$p = ([wmiclass]'Win32_Process').Create(%s, %s); "
               "if ($p.ReturnValue -ne 0) { exit 1 }; "
@@ -172,7 +175,7 @@ def _spawn_wmi(argv: list) -> int:
         return 0
 
 
-def _spawn_popen(argv: list) -> int:
+def _spawn_popen(argv: list, script: str | None = None) -> int:
     """退路：DETACHED_PROCESS 直接拉起。在这台机器上可能随命令结束被带走。"""
     flags = 0
     if os.name == "nt":
@@ -180,7 +183,7 @@ def _spawn_popen(argv: list) -> int:
         flags = 0x00000008 | 0x00000200
     try:
         proc = subprocess.Popen(
-            [sys.executable, str(pathlib.Path(__file__).resolve())] + argv,
+            [sys.executable, str(pathlib.Path(script or __file__).resolve())] + argv,
             cwd=str(ROOT),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -193,11 +196,11 @@ def _spawn_popen(argv: list) -> int:
         return 0
 
 
-def _spawn_detached(argv: list) -> int:
-    pid = _spawn_wmi(argv)
+def _spawn_detached(argv: list, script: str | None = None) -> int:
+    pid = _spawn_wmi(argv, script)
     if pid:
         return pid
-    child = _spawn_popen(argv)
+    child = _spawn_popen(argv, script)
     if child:
         print("      [提示] WMI 创建失败，退回 DETACHED_PROCESS"
               "（进程可能随本命令结束被带走）。")
@@ -237,6 +240,12 @@ def main() -> int:
         except OSError:
             pass
         print("已停止 PID %d" % pid)
+        # 看门狗每 60 秒探活一次，连着两次不通就会把服务重新拉起来。
+        # 不提示的话，使用者会以为「停了又自己活了」。
+        wd = DATA / "watchdog.pid"
+        if wd.exists():
+            print("  提示：看门狗仍在运行，约 2 分钟后会重新拉起服务；"
+                  "彻底停止请先 python tools/watchdog.py --stop")
         return 0
 
     if _port_in_use(args.host, args.port):

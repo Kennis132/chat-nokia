@@ -112,6 +112,11 @@ DEFAULT_CONFIG = {
     "image_search_timeout": 6,     # 抓 Bing 图片结果的超时（秒，仅兜底）
     "image_query_plan": True,      # 查询理解层：LLM 只把口语改写成检索词 + ACG 判定
     "image_search_budget": 10,     # 补图整体硬预算（秒）—— 绝不击穿功能机 25 秒
+    # ddgs 图搜后端：本机实测 DuckDuckGo 直连必超时（5s 白等），bing 后端
+    # 0.6~0.9s 稳定返回；auto 会并发两个引擎，任一失败整单抛错，等于每次先赔 5 秒。
+    "image_ddgs_backend": "bing",  # bing / duckduckgo / auto（auto 仅网络全通时可用）
+    "image_ddgs_timeout": 4,       # 单个 ddgs 后端的超时（秒），超了就让调用方降级
+    "image_safebooru_timeout": 2.5,  # safebooru 实测 20s+ 才响应，只当最后的补充
     "image_blocked_hosts": [],     # 追加的图源黑名单域名（内置壁纸/攻略站已屏蔽）
     # 可选付费图搜：Parallel Images API（官方 REST，fast 约 1 秒 / $1 每千次，
     # 新账号每月有免费额度）。provider=parallel 且填 api_key 才启用；
@@ -1297,14 +1302,19 @@ def ddgs_image_search(cfg: dict, query: str, limit: int,
         print("[配图] ddgs 未安装，跳过免费图搜源", flush=True)
         return []
     excl = exclude or ()
+    # 后端必须显式指定：本机 DuckDuckGo 直连必超时，auto 会并发两引擎、
+    # 任一失败整单抛错，等于每次先白赔 5 秒。bing 后端实测 0.6~0.9 秒稳定。
+    backend = str(cfg.get("image_ddgs_backend") or "bing").strip().lower() or "bing"
+    try:
+        timeout = max(1.0, float(cfg.get("image_ddgs_timeout") or 4))
+    except (TypeError, ValueError):
+        timeout = 4.0
+    proxy = (cfg.get("proxy") or "").strip() or None
     out: list = []
     try:
-        kwargs = {"max_results": max(limit * 2, 8)}
-        proxy = (cfg.get("proxy") or "").strip()
-        if proxy:
-            kwargs["proxy"] = proxy
-        with DDGS() as ddgs:
-            for r in ddgs.images(query, **kwargs):
+        with DDGS(proxy=proxy, timeout=timeout) as ddgs:
+            for r in ddgs.images(query, max_results=max(limit * 2, 8),
+                                 backend=backend):
                 u = valid_image_url(str(r.get("image") or ""))
                 if not u or u in excl:
                     continue
@@ -1314,8 +1324,8 @@ def ddgs_image_search(cfg: dict, query: str, limit: int,
                 if len(out) >= limit:
                     break
     except Exception as exc:                    # noqa: BLE001 图搜失败静默降级
-        print("[配图] ddgs 图搜异常：%s: %s"
-              % (type(exc).__name__, str(exc)[:70]), flush=True)
+        print("[配图] ddgs 图搜异常（backend=%s）：%s: %s"
+              % (backend, type(exc).__name__, str(exc)[:70]), flush=True)
     return out
 
 
@@ -1522,10 +1532,38 @@ def _og_junk(url: str) -> bool:
 # 图标二维码 / URL 去重。图对不对交给搜索源的相关度排序，不再自我认证。
 _IMAGE_BLOCKED_HOSTS = (
     "wallpapersafari.com",   # 壁纸农场：标题党，图片与查询常无关
+    "wallpaperaccess.com",   # 壁纸站：实测搜「cyberpunk city」返回的全是宽幅壁纸
+    "wallpapercave.com",
+    "hdqwalls.com",
+    "peakpx.com",
+    "alphacoders.com",
+    "wallpaperengine.space",
     "9game.cn",              # 九游：技能数值表冒充角色立绘（2026-11-29 实测）
     "gamersky.com",          # 攻略站：图多为教程截图
     "ali213.net",
 )
+# 注意：**不拉黑水印图库**（699pic / freepik / dreamstime / pngtree 等）。
+# 「雪地里的柴犬」这类通用查询，bing 返回的前 8 张几乎全来自这些站，
+# 拉黑后直接 0 图；220px 下带水印远好过没有图。
+
+def _relevance_rank(items: list, *keywords: str) -> list:
+    """机械相关性排序：标题/来源命中检索词的候选提前，其余保持原序。
+
+    纯字符串匹配，不调模型、不引入视觉质检——2026-12-04 已证明视觉打分
+    会让壁纸图互相认证出 10 分。这里只回答「标题里有没有出现要找的词」。
+    中文实体配英文标题时命中数为 0，此时稳定排序 → 等价于原顺序。
+    """
+    tokens: set = set()
+    for kw in keywords:
+        tokens |= _entity_tokens(kw)
+    if not tokens or not items:
+        return items
+    def hits(item: dict) -> int:
+        blob = ("%s %s" % (item.get("title") or "",
+                           item.get("source") or "")).lower()
+        return sum(1 for t in tokens if len(t) >= 2 and t in blob)
+    return [it for _, it in sorted(enumerate(items),
+                                   key=lambda p: (-hits(p[1]), p[0]))]
 
 
 def _image_junk(item: dict, cfg: dict | None = None) -> bool:
@@ -1994,10 +2032,11 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
                                   % (text[:200], raw_query[:80]), pool_size, excl)
                    if api_on else None)
 
+        # —— 第一波：主源（ddgs 主词 / 第二候选 / ACG 追加 / 可选 Parallel）——
+        # 实测 bing 后端 0.6~0.9 秒返回，够图就立刻出图，不再白等 og/booru
+        # （它们曾把总耗时推到 8~10 秒，逼近功能机 25 秒红线）。
         ddgs_out: list = []
         q2_out: list = []
-        booru: list = []
-        og: list = []
         api_out: list = []
         try:
             ddgs_out = fut_ddgs.result(timeout=min(3.0, max(0.5, deadline - time.time()))) or []
@@ -2024,28 +2063,49 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
                 ddgs_out += fut_acg.result(timeout=min(3.0, max(0.5, deadline - time.time()))) or []
             except Exception:                     # noqa: BLE001
                 pass
+        if fut_api is not None:
+            try:
+                api_out = fut_api.result(timeout=min(3.0, max(0.5, deadline - time.time()))) or []
+            except Exception as exc:              # noqa: BLE001
+                print("[配图] Parallel 链路异常：%s: %s"
+                      % (type(exc).__name__, str(exc)[:60]), flush=True)
+
+        # 主源结果按机械相关性排序后过滤；够张数就直接交付。
+        primary = _rrf_merge(api_out, ddgs_out, q2_out)
+        kept = deterministic_filter(
+            _relevance_rank(primary, search_query, raw_query), cfg, excl, limit)
+        if len(kept) >= limit:
+            print("[配图] 出图 %d 张「%s」（%.1fs，主源命中）"
+                  % (len(kept), search_query[:24], time.time() - started),
+                  flush=True)
+            return kept
+
+        # —— 第二波：主源不够才等补充源 ——
+        # safebooru 实测 20.7 秒才响应，给再多预算也等不到，只当最后的补充。
+        booru: list = []
+        og: list = []
+        try:
+            booru_timeout = max(1.0, float(cfg.get("image_safebooru_timeout") or 2.5))
+        except (TypeError, ValueError):
+            booru_timeout = 2.5
         if fut_booru is not None:
             try:
-                booru = fut_booru.result(timeout=min(6.0, max(0.5, deadline - time.time()))) or []
+                booru = fut_booru.result(
+                    timeout=min(booru_timeout,
+                                max(0.5, deadline - time.time()))) or []
             except Exception as exc:              # noqa: BLE001
                 print("[配图] safebooru 异常：%s: %s"
                       % (type(exc).__name__, str(exc)[:60]), flush=True)
-        if fut_og is not None:
+        if fut_og is not None and time.time() < deadline:
             try:
                 og = fut_og.result(timeout=min(_og_budget(cfg),
                                                max(0.5, deadline - time.time()))) or []
             except Exception as exc:              # noqa: BLE001
                 print("[配图] og 链路异常：%s: %s"
                       % (type(exc).__name__, str(exc)[:60]), flush=True)
-        if fut_api is not None:
-            try:
-                api_out = fut_api.result(timeout=min(5.0, max(0.5, deadline - time.time()))) or []
-            except Exception as exc:              # noqa: BLE001
-                print("[配图] Parallel 链路异常：%s: %s"
-                      % (type(exc).__name__, str(exc)[:60]), flush=True)
 
         # 各源按自身相关度排名，RRF 融合后再做确定性过滤。
-        merged = _rrf_merge(api_out, ddgs_out, q2_out, booru, og)
+        merged = _rrf_merge(primary, booru, og)
 
         # Bing 只在上面全空时兜底，且受剩余预算约束。
         if not merged and fallback and time.time() < deadline:
@@ -2058,7 +2118,8 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
                       % (type(exc).__name__, str(exc)[:60]), flush=True)
                 merged = []
 
-        kept = deterministic_filter(merged, cfg, excl, limit)
+        kept = deterministic_filter(
+            _relevance_rank(merged, search_query, raw_query), cfg, excl, limit)
         if not kept:
             print("[配图] 确定性过滤后无可用图，查询：%s（%.1fs）"
                   % (search_query[:30], time.time() - started), flush=True)
@@ -2068,7 +2129,9 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
                   flush=True)
         return kept
     finally:
-        sources.shutdown(wait=False)              # 不等待超时线程，主流程立即返回
+        # 不等待超时线程；顺便取消还没开始的补充任务（早退时 og/booru 往往
+        # 刚提交就被放弃，留着它们白跑只会占带宽）。
+        sources.shutdown(wait=False, cancel_futures=True)
 
 
 def attach_images(cfg: dict, items: list) -> list:

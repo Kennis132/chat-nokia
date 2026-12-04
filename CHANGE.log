@@ -5,6 +5,29 @@
 
 ## 2026-12-04
 
+- **22:0x 搜图链路实测调优 + 服务看门狗**（Kenny：「优化搜图逻辑，确保真实场景可用」）
+  - **主因定位（实测，不是推测）**：ddgs 的 `auto` 后端会同时打 DuckDuckGo 与 Bing，
+    本机 DuckDuckGo 直连必超时（5.0s `TimeoutException`），任一引擎失败整单抛错，
+    所以每次图搜都先白赔 5 秒再降级。显式 `backend="bing"` 后 0.6~0.9 秒稳定返回 8 张。
+    新增 `image_ddgs_backend`（默认 bing）/ `image_ddgs_timeout`（4 秒），
+    并把超时真正传给 `DDGS(timeout=...)`（旧代码把 proxy 塞进 images() 的 kwargs，是无效的）。
+  - **safebooru 实测 20.7 秒**才响应，代码只等 6 秒 → ACG 补充源一直空转。
+    新增 `image_safebooru_timeout`（2.5 秒），且只当「主源不够图」时的最后补充。
+  - **两波 + 早退**：主源（ddgs 主词/第二候选/ACG/Parallel）够图立刻返回，
+    不再等 og/booru/Bing。实测补图段 8~10 秒 → **1.4~1.7 秒**，端到端 2.4~5.4 秒。
+  - **机械相关性排序** `_relevance_rank`：标题/来源命中检索词的候选提前，
+    纯字符串匹配，不调模型（视觉打分已于 20:xx 整体删除）。
+  - **黑名单补壁纸站**：wallpaperaccess / hdqwalls / peakpx / alphacoders /
+    wallpaperengine.space 等；**水印图库保留**（699pic/freepik/dreamstime），
+    否则「雪地里的柴犬」这类通用查询会直接 0 图。
+  - **新增 `tools/watchdog.py`**：服务两次静默消失（日志最后一条仍是正常 200、
+    无 traceback），WMI 常驻挡不住被回收。看门狗按 HTTP 探活判故障，
+    连失两次才重启（重启前再确认，避免双开），`--detach/--once/--stop`。
+  - `run_service.py` 的 `_spawn_*` 增加 `script` 参数：看门狗复用这些函数时，
+    原来会把 watchdog 的参数交给 run_service 解析（argparse 直接退出），已修。
+  - 验证：单测 60 → **64 项全过**；故障演练「停服 → 看门狗 1 秒内拉起 → HTTP 200」；
+    `/i/<id>` 返回 200 `image/jpeg`（11.6KB），功能机可显示。
+
 - **20:xx 修复多轮配图丢实体 + 多候选融合 + 可选 Parallel 图搜 + 装 Pillow**
   （Kenny：「自己看会话、查日志找问题，查网上成熟方案」）
   - 证据：`data/chat/13f1b665...-20261204205315.jsonl` 里「再换一张」被模型
