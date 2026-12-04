@@ -87,6 +87,7 @@ NokiaWeb 服务已启动
 | `max_tokens` | `600` | 限流用，压低单次响应时间 |
 | `timeout` | `25` | 后端硬超时（秒）。要小于 Opera 代理取源站的约 30 秒超时 |
 | `visible_messages` | `6` | 页面上渲染的消息条数，更早的折叠成一行提示 |
+| `history_limit` | `20` | 回放给模型的历史消息条数上限（`0` = 不限）。超出时保留首轮 `user`（话题锚）+ 最近 N 条 |
 | `web_search` | `true` | 联网搜索开关。官方来源由服务端执行，tavily/exa 走客户端工具调用；改 `false` 可省钱省时 |
 | `web_search_max_uses` | `2` | tavily/exa 单条回答最多触发几次搜索；官方来源由服务端控制，不使用该值 |
 | `image_result_max` | `2` | 搜索结果配图最多几张；`0` 关闭 |
@@ -171,6 +172,26 @@ Opera Mini 4.4 没有文件上传，所以「贴图」是**图片链接**，不�
 旧的打分质检（`image_qc` / `image_qc_pool` / `image_qc_rounds` /
 `image_qc_timeout` / `image_qc_min_score` / `qc_backend`）及其代码已于
 2026-12-04 整体删除；旧配置文件里若还留着这些键，会被加载器忽略。
+
+### 上下文与 token
+
+整段历史每轮原样重发，长会话的输入 token 会线性膨胀（实测 18 条消息的会话
+单次请求已 2.7 万 token、历史占 97.5%），首 token 延迟跟着涨。两处收敛：
+
+1. `history_limit`（默认 20 条）：超出时保留首轮 `user`（话题锚）+ 最近 N 条，
+   并保证裁完的第一条是 `user`。
+2. **历史图片降级**：只保留最新一张图的 `image` 块，更早的换成文字占位
+   （每张图每轮约 400~800 token；有 `image_desc` 文字描述兜底）。
+
+每次模型调用都会在日志里留一行用量，便于核对优化效果：
+
+```
+[用量] plan   in=254  cached=0   out=65
+[用量] main   in=241  cached=384 out=78
+```
+
+`in` 是**未命中缓存**的输入，`cached` 是 DeepSeek 自动上下文缓存命中的部分
+（命中部分价格更低），总输入 = `in + cached`。`plan` 是配图前的查询改写调用。
 
 ### 搜索结果配图（官方以图搜图）
 

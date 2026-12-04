@@ -88,6 +88,10 @@ DEFAULT_CONFIG = {
     "max_tokens": 600,
     "timeout": 25,
     "visible_messages": 6,
+    # 回放给模型的历史消息条数上限（0 = 不限）。整段历史原样重发会让长会话的
+    # 输入 token 线性膨胀（18 条已 2.7 万 token），首 token 延迟跟着涨。
+    # 超出时保留「首轮 user（话题锚）+ 最近 N 条」。
+    "history_limit": 20,
     # 联网搜索有两条互斥链路：
     #   * 官方来源：声明 deepseek_web_search / deepseek_read_url，服务端自己执行；
     #   * tavily / exa：声明自定义 web_search 工具，本进程执行后回填 tool_result。
@@ -459,12 +463,19 @@ def meta_of(path: Path) -> dict:
     return {}
 
 
-def transcript(path: Path) -> list:
+def transcript(path: Path, cfg: dict | None = None) -> list:
     """回放给模型的消息：只保留 user/assistant，且 content 是块列表（原样回放）。
 
     用户贴图若走了识图桥，记录里会带 image_desc（模型看的文字描述，页面不显示）——
     在这里把它作为独立 text 块拼进消息，主模型就能「看懂」图，
     而不需要 DeepSeek 自己的多模态能力。
+
+    2026-12-04 token 审计：原实现全量回放，18 条消息的会话单次请求已达
+    2.7 万 token，历史占 97.5%，且随轮次线性增长（首 token 延迟跟着涨）。
+    现在两处收敛：
+    - `history_limit` 截断到最近 N 条，并保留首轮 user 作为话题锚；
+    - 历史里的 image 块只留最新一张，更早的换文字占位——每张图每轮约
+      400~800 token，模型即使看不到原图，也还有 image_desc 文字兜底。
     """
     out: list = []
     for r in read_records(path):
@@ -478,6 +489,43 @@ def transcript(path: Path) -> list:
             content = list(content) + [{"type": "text",
                                         "text": "[用户贴的图片内容] " + desc}]
         out.append({"role": r["role"], "content": content})
+    if not out:
+        return out
+
+    # ① 图片降级：只保留最新一张的 image 块
+    last_img = -1
+    for i, msg in enumerate(out):
+        if any(isinstance(b, dict) and b.get("type") == "image"
+               for b in msg["content"]):
+            last_img = i
+    if last_img >= 0:
+        for i, msg in enumerate(out):
+            if i == last_img:
+                continue
+            msg["content"] = [
+                {"type": "text", "text": "[用户此前贴过一张图片]"}
+                if isinstance(b, dict) and b.get("type") == "image" else b
+                for b in msg["content"]
+            ]
+
+    # ② 历史窗口：保留首轮 user（话题锚）+ 最近 N 条
+    limit = 0
+    if cfg:
+        try:
+            limit = max(0, int(cfg.get("history_limit") or 0))
+        except (TypeError, ValueError):
+            limit = 0
+    if limit and len(out) > limit:
+        start = max(0, len(out) - limit)
+        # 裁到以 user 开头，别让请求的第一条是 assistant。
+        while start < len(out) - 1 and out[start]["role"] != "user":
+            start += 1
+        head = next((i for i, m in enumerate(out) if m["role"] == "user"), None)
+        tail = out[start:]
+        if head is not None and head < start:
+            out = [out[head]] + tail
+        else:
+            out = tail
     return out
 
 
@@ -1028,28 +1076,15 @@ _PLAN_LOCK = threading.Lock()
 # 2026-12-04 二次修复：只把当前一句交给模型时，「再换一张」会被直译成
 # "another different image"，实体全丢；缓存 key 只有 text 还会跨会话串味。
 # 参考 ReCQR / LLM4CS：首轮锚定 + 窗口化历史 + 先改写后检索，改写层独立可评估。
-_PLAN_PROMPT = """你要为通用图片搜索引擎改写检索词。用户想要图片，说法可能很口语化。
-请严格输出 JSON（不要代码块、不要解释）：
+_PLAN_PROMPT = """把用户的图片请求改写成图搜检索词，只输出 JSON（无代码块、无解释）：
+{"entity":"核心实体，保留原文作品/角色名，不翻译","web_query":"英文主检索词，≤12 词，含全部限定词","web_queries":["主词","换个措辞","中文原词"],"acg":false,"booru_tags":""}
 
-{
-  "entity": "用户要找的核心实体。保留用户原文里的作品名/角色名/物体名，不要翻译",
-  "web_query": "主检索词：英文优先，含全部关键限定词，不超过 12 个词",
-  "web_queries": ["主检索词", "换一种角度或措辞的检索词", "中文原词或更宽泛的检索词"],
-  "acg": true 或 false,
-  "booru_tags": "仅当 acg=true 时给：动漫图站标签串（英文标签，2~4 个，角色名用 角色名_(作品名) 格式）；acg=false 时给空字符串"
-}
-
+历史锚点（延续请求必须沿用）：「%s」；最近对话：「%s」
 规则：
-- 历史锚点（必须保留的实体）：「%s」。最近对话：「%s」。
-- 当前请求若是「再换一张/换一个/同款/别的角度」这类延续动作、本身没有实体，
-  entity 必须沿用历史锚点里的实体，web_query 只改变角度或属性。
-  **严禁把动作词翻译成 "another different image" 这种不带实体的泛词**。
-- entity 不能为空；web_queries 给 2~3 条措辞互补的词，每条都必须保留实体。
-- web_query 必须保留限定词（机型/颜色/场景/动作/版本/作品名等），
-  用国际通用拼写便于搜到真图（「《星塔旅人》魔王的同人图」→
-  "Stella Sora Maou fanart illustration"）。
-- acg=true 仅当用户在找动漫/游戏角色、插画、二次元立绘（含角色名、作品名）；
-  照片、实物、动物、新闻、景点一律 false。
+- 「再换一张/换一个/同款」这类延续请求本身没有实体：entity 用锚点实体、只改角度，
+  禁止把动作词译成 another different image 这类泛词。
+- entity 不能为空；web_queries 2~3 条且每条都含实体；web_query 保留机型/颜色/场景/作品名等限定词。
+- acg 仅在找动漫/游戏角色、插画、立绘时为 true；照片/实物/动物/景点为 false，且 booru_tags 留空。
 
 当前请求：「%s」"""
 
@@ -1116,11 +1151,11 @@ def image_plan(cfg: dict, text: str, history: list | None = None) -> dict:
     try:
         blocks, err = post_messages(dict(cfg, timeout=8, max_tokens=420), {
             "model": cfg.get("model"),
-            "max_tokens": 420,
+            "max_tokens": 240,
             "thinking": {"type": "disabled"},
             "messages": [{"role": "user", "content":
                           _PLAN_PROMPT % (anchor[:80], context, text[:200])}],
-        })
+        }, label="plan")
         if err or not blocks:
             raise RuntimeError(str(err or "空回答"))
         answer = "".join(b.get("text", "") for b in blocks
@@ -1192,7 +1227,7 @@ def _booru_tags_for_query(cfg: dict, query: str) -> str:
             "max_tokens": 120,
             "thinking": {"type": "disabled"},
             "messages": [{"role": "user", "content": prompt}],
-        })
+        }, label="booru")
         text = "".join(b.get("text", "") for b in blocks or []
                        if isinstance(b, dict) and b.get("type") == "text")
     except Exception:                           # noqa: BLE001
@@ -1638,11 +1673,13 @@ def official_search_pages(cfg: dict, query: str, pages: int = 6,
                       "content": [{"type": "text", "text": "请搜索：" + query}]}],
         "tools": official_tool_definitions(),
     }
-    blocks, err = post_messages(dict(cfg, timeout=timeout), payload)
+    blocks, err = post_messages(dict(cfg, timeout=timeout), payload,
+                                label="og-search")
     # 偶发：这一次模型没调搜索工具（同一条查询两次返回的结果差别很大）。
     # 补一次，但把超时压到 4 秒，别把后面的抓页时间挤没了。
     if err or not _og_has_results(blocks):
-        blocks, err = post_messages(dict(cfg, timeout=min(4.0, timeout)), payload)
+        blocks, err = post_messages(dict(cfg, timeout=min(4.0, timeout)), payload,
+                                    label="og-retry")
     if err or not blocks:
         return []
 
@@ -2015,18 +2052,10 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
                      if plan["acg"] else "")
         fut_acg = sources.submit(ddgs_image_search, cfg, acg_query,
                                  pool_size, excl) if acg_query else None
-        fut_booru = None
-        if plan["acg"]:
-            booru_cfg = dict(cfg)
-            if plan["booru_tags"]:
-                booru_cfg["_booru_tags_override"] = plan["booru_tags"]
-            fut_booru = sources.submit(safebooru_candidates, booru_cfg,
-                                       plan["booru_tags"] or raw_query, 4)
-        fut_og = None
-        # ACG 的来源页 og 实测 0 命中、白等 5 秒，跳过；ddgs + safebooru 已覆盖。
-        if not plan["acg"] and mode != "bing" and og_source_available(cfg, source):
-            fut_og = sources.submit(og_image_search, cfg, search_query,
-                                    pool_size, excl)
+        # 补充源（safebooru / og / Parallel）**不在这里提交**：
+        # 主源够图就早退，可早退时这些线程早已开跑，cancel_futures 也拦不住——
+        # 实测早退后日志仍出现「官方检索 6 个来源页」，等于白白多付一次模型调用。
+        # 改成第二波确认不够图时再提交，早退场景零浪费。
         fut_api = (sources.submit(parallel_image_search, cfg, queries,
                                   "用户想要：%s；必须保留实体：%s"
                                   % (text[:200], raw_query[:80]), pool_size, excl)
@@ -2080,7 +2109,7 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
                   flush=True)
             return kept
 
-        # —— 第二波：主源不够才等补充源 ——
+        # —— 第二波：主源不够才提交并等待补充源 ——
         # safebooru 实测 20.7 秒才响应，给再多预算也等不到，只当最后的补充。
         booru: list = []
         og: list = []
@@ -2088,7 +2117,12 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
             booru_timeout = max(1.0, float(cfg.get("image_safebooru_timeout") or 2.5))
         except (TypeError, ValueError):
             booru_timeout = 2.5
-        if fut_booru is not None:
+        if plan["acg"]:
+            booru_cfg = dict(cfg)
+            if plan["booru_tags"]:
+                booru_cfg["_booru_tags_override"] = plan["booru_tags"]
+            fut_booru = sources.submit(safebooru_candidates, booru_cfg,
+                                       plan["booru_tags"] or raw_query, 4)
             try:
                 booru = fut_booru.result(
                     timeout=min(booru_timeout,
@@ -2096,7 +2130,11 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
             except Exception as exc:              # noqa: BLE001
                 print("[配图] safebooru 异常：%s: %s"
                       % (type(exc).__name__, str(exc)[:60]), flush=True)
-        if fut_og is not None and time.time() < deadline:
+        # ACG 的来源页 og 实测 0 命中、白等 5 秒，跳过；ddgs + safebooru 已覆盖。
+        if (not plan["acg"] and mode != "bing" and time.time() < deadline
+                and og_source_available(cfg, source)):
+            fut_og = sources.submit(og_image_search, cfg, search_query,
+                                    pool_size, excl)
             try:
                 og = fut_og.result(timeout=min(_og_budget(cfg),
                                                max(0.5, deadline - time.time()))) or []
@@ -2564,10 +2602,12 @@ def search_tool_definition() -> dict:
     }
 
 
-def post_messages(cfg: dict, payload: dict) -> tuple[list | None, str | None]:
+def post_messages(cfg: dict, payload: dict,
+                  label: str = "") -> tuple[list | None, str | None]:
     """向 Anthropic 兼容端点发一次 /messages，返回 (内容块列表, 错误)。
 
     错误统一翻译成中文短句——240px 的屏塞不下原始 JSON，也看不懂。
+    label 只用于用量日志，区分主回答 / 查询改写 / booru 翻译这些调用。
     """
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
@@ -2591,6 +2631,18 @@ def post_messages(cfg: dict, payload: dict) -> tuple[list | None, str | None]:
             return None, f"接口返回错误：{str(msg)[:80]}"
         if isinstance(data, dict) and data.get("stop_reason") == "refusal" and not data.get("content"):
             return None, "内容被安全审核拒答。"
+        # 用量只记日志，不参与业务判断：没有这行就无法证明「省了多少 token」。
+        # 缓存字段两种协议都可能出现（Anthropic cache_read_* / OpenAI prompt_cache_hit_*）。
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if isinstance(usage, dict) and usage:
+            # in 是**未命中缓存**的输入；cached 是命中部分（Anthropic 语义）。
+            # 总输入 = in + cached。OpenAI 风格只有 prompt_cache_hit_tokens，
+            # 其 input_tokens 已含缓存，这里只做展示、不做求和，避免重复计算。
+            cache = usage.get("cache_read_input_tokens",
+                              usage.get("prompt_cache_hit_tokens", 0))
+            print("[用量] %-6s in=%s cached=%s out=%s"
+                  % (label or "-", usage.get("input_tokens", "?"), cache,
+                     usage.get("output_tokens", "?")), flush=True)
         return data.get("content") or [], None
     except urllib.error.HTTPError as exc:
         detail = ""
@@ -2715,11 +2767,11 @@ def call_official(cfg: dict, messages: list, use_search: bool,
     }
     if use_search:
         payload["tools"] = official_tool_definitions()
-    blocks, err = post_messages(cfg, payload)
+    blocks, err = post_messages(cfg, payload, label="main")
     reply = extract_text(blocks or [])
     # 偶发空返回：同一请求实测 0.34 秒就回空 body，重试一次基本能拿到内容。
     if not err and not reply:
-        blocks, err = post_messages(cfg, payload)
+        blocks, err = post_messages(cfg, payload, label="main-retry")
         reply = extract_text(blocks or [])
     if err:
         return None, err, []
@@ -2793,7 +2845,7 @@ def call_deepseek(cfg: dict, messages: list, source: str = "",
         if tool is not None and used < max_uses:
             payload["tools"] = [tool]
 
-        blocks, err = post_messages(cfg, payload)
+        blocks, err = post_messages(cfg, payload, label="chat")
         if err:
             return None, err, added
         calls = [b for b in blocks if b.get("type") == "tool_use"]
@@ -3396,7 +3448,7 @@ class Handler(BaseHTTPRequestHandler):
                     user_rec["image_desc"] = image_desc
                 append_records(path_obj, [user_rec])
 
-                history = transcript(path_obj)
+                history = transcript(path_obj, cfg)
                 cookies = self._cookies_in()
                 source = cookies.get(COOKIE_SRC, "")
                 img_on = image_on(cfg, cookies.get(COOKIE_IMG, ""))

@@ -53,6 +53,7 @@ CONFIG_EXAMPLE = {
     "max_tokens": 600,
     "timeout": 25,
     "visible_messages": 6,
+    "history_limit": 20,
     "web_search": True,
     "web_search_max_uses": 2,
     "image_result_max": 2,

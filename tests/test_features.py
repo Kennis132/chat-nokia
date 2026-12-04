@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -79,7 +80,7 @@ class FeatureTests(unittest.TestCase):
             ],
         }]
 
-        def fake_post(cfg, payload):
+        def fake_post(cfg, payload, label=""):
             calls.append(payload)
             return blocks, None
 
@@ -111,7 +112,7 @@ class FeatureTests(unittest.TestCase):
             {"role": "user", "content": [{"type": "text", "text": "新问题"}]},
         ]
 
-        def fake_post(cfg, payload):
+        def fake_post(cfg, payload, label=""):
             calls.append(payload)
             return [{"type": "text", "text": "新回答"}], None
 
@@ -129,7 +130,7 @@ class FeatureTests(unittest.TestCase):
     def test_custom_provider_keeps_client_tool_loop(self):
         calls = []
 
-        def fake_post(cfg, payload):
+        def fake_post(cfg, payload, label=""):
             calls.append(payload)
             if len(calls) == 1:
                 return [{"type": "tool_use", "id": "t1", "name": "web_search",
@@ -160,7 +161,7 @@ class FeatureTests(unittest.TestCase):
         ]
         calls = []
 
-        def fake_post(cfg, payload):
+        def fake_post(cfg, payload, label=""):
             calls.append(payload)
             return [{"type": "text", "text": "新回答"}], None
 
@@ -205,7 +206,7 @@ class FeatureTests(unittest.TestCase):
     def test_official_search_ignores_max_uses(self):
         calls = []
 
-        def fake_post(cfg, payload):
+        def fake_post(cfg, payload, label=""):
             calls.append(payload)
             return [{"type": "text", "text": "答"}], None
 
@@ -229,7 +230,7 @@ class FeatureTests(unittest.TestCase):
         ]
         calls = []
 
-        def fake_post(cfg, payload):
+        def fake_post(cfg, payload, label=""):
             calls.append(payload)
             return [{"type": "text", "text": "新回答"}], None
 
@@ -360,7 +361,7 @@ class FeatureTests(unittest.TestCase):
 
         seen = {}
 
-        def fake_post(cfg_, payload):
+        def fake_post(cfg_, payload, label=""):
             seen["system"] = payload.get("system")
             return [{"type": "text", "text": "图在下面"}], None
 
@@ -520,7 +521,7 @@ class FeatureTests(unittest.TestCase):
         cfg = base_cfg("deepseek")
         seen = {}
 
-        def fake_post(cfg_, payload):
+        def fake_post(cfg_, payload, label=""):
             seen["system"] = payload.get("system")
             return [{"type": "text", "text": "好"}], None
 
@@ -535,7 +536,7 @@ class FeatureTests(unittest.TestCase):
         cfg = base_cfg("deepseek")
         calls = []
 
-        def fake_post(cfg_, payload):
+        def fake_post(cfg_, payload, label=""):
             calls.append(1)
             if len(calls) == 1:
                 return [], None
@@ -700,7 +701,7 @@ class FeatureTests(unittest.TestCase):
         # 第一次没触发搜索 → 补一次（实测同一条查询两次结果差别很大）
         calls = []
 
-        def fake_post(c, payload):
+        def fake_post(c, payload, label=""):
             calls.append(payload)
             return ([], None) if len(calls) == 1 else (blocks, None)
 
@@ -895,6 +896,89 @@ class FeatureTests(unittest.TestCase):
         # 自定义黑名单（配置项可追加）
         cfg["image_blocked_hosts"] = ["good.com"]
         self.assertEqual(app.deterministic_filter(items, cfg, set(), 5), [])
+
+    def test_transcript_limits_history_keeps_first_user(self):
+        """历史超上限只留首轮 user + 最近 N 条，长会话输入不再线性膨胀。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.jsonl"
+            recs = []
+            for i in range(12):
+                recs.append({"role": "user",
+                             "content": [{"type": "text", "text": "问题%d" % i}]})
+                recs.append({"role": "assistant",
+                             "content": [{"type": "text", "text": "回答%d" % i}]})
+            app.append_records(path, recs)
+            tr = app.transcript(path, {"history_limit": 6})
+            full = app.transcript(path, {"history_limit": 0})
+        self.assertLessEqual(len(tr), 7, "首轮锚 + 最近 N 条")
+        self.assertEqual(tr[0]["content"][0]["text"], "问题0",
+                         "首轮 user 必须保留为话题锚")
+        self.assertEqual(tr[-1]["content"][0]["text"], "回答11")
+        self.assertEqual(len(full), 24, "history_limit=0 表示不限制")
+
+    def test_transcript_downgrades_old_image_blocks(self):
+        """历史图片只留最新一张，更早的换成文字占位（每张每轮 400~800 token）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.jsonl"
+            app.append_records(path, [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "看图1"},
+                    {"type": "image", "source": {"type": "url",
+                                                 "url": "https://a.com/1.jpg"}}]},
+                {"role": "assistant",
+                 "content": [{"type": "text", "text": "好"}]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "再看这张"},
+                    {"type": "image", "source": {"type": "url",
+                                                 "url": "https://a.com/2.jpg"}}]},
+            ])
+            tr = app.transcript(path, {})
+        first = [b.get("type") for b in tr[0]["content"]]
+        last = [b.get("type") for b in tr[2]["content"]]
+        self.assertEqual(first, ["text", "text"], "旧图必须降级为文字")
+        self.assertIn("此前贴过", tr[0]["content"][1]["text"])
+        self.assertEqual(last, ["text", "image"], "最新一张保留原始 image 块")
+
+    def test_plan_prompt_is_compact(self):
+        """改写 prompt 保持精简（token 审计项），且五个输出字段都不能少。"""
+        self.assertLess(len(app._PLAN_PROMPT), 520)
+        for key in ("entity", "web_query", "web_queries", "acg", "booru_tags"):
+            self.assertIn(key, app._PLAN_PROMPT)
+
+    def test_post_messages_logs_usage(self):
+        """每次调用都记 usage：没有这行就无法证明 token 优化是否生效。"""
+        cfg = base_cfg("deepseek")
+        body = json.dumps({
+            "content": [{"type": "text", "text": "hi"}],
+            "usage": {"input_tokens": 1234, "output_tokens": 56,
+                      "cache_read_input_tokens": 1000},
+        })
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n=None):
+                return body.encode("utf-8")
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                return _Resp()
+
+        buf = io.StringIO()
+        with mock.patch.object(app, "build_opener", return_value=_Opener()), \
+             mock.patch("sys.stdout", buf):
+            blocks, err = app.post_messages(cfg, {"model": "m", "messages": []},
+                                            label="main")
+        self.assertIsNone(err)
+        self.assertEqual(blocks[0]["text"], "hi")
+        out = buf.getvalue()
+        self.assertIn("[用量]", out)
+        self.assertIn("in=1234", out)
+        self.assertIn("cached=1000", out)
 
     def test_transcript_injects_image_desc(self):
         """识图桥的图片描述只在 transcript 里拼给模型，原样回放其他记录。"""
