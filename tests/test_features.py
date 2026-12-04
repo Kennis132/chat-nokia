@@ -377,8 +377,10 @@ class FeatureTests(unittest.TestCase):
         """贴了图不补搜；没命中触发词不搜；命中且没贴图才搜。"""
         cfg = base_cfg("deepseek")
         cfg["image_qc"] = False  # 本测试只看搜索侧开关，不测质检
+        cfg["image_query_plan"] = False
         hit = [{"url": "https://img.example.com/1.jpg", "title": "猫"}]
-        with mock.patch.object(app, "bing_image_search", return_value=hit) as bing:
+        with mock.patch.object(app, "ddgs_image_search", return_value=[]), \
+             mock.patch.object(app, "bing_image_search", return_value=hit) as bing:
             self.assertEqual(len(app.search_supplementary(cfg, "来几张猫的图片", False)), 1)
             self.assertEqual(app.search_supplementary(cfg, "来几张猫的图片", True), [])
             self.assertEqual(app.search_supplementary(cfg, "你好", False), [])
@@ -605,8 +607,10 @@ class FeatureTests(unittest.TestCase):
         cfg = base_cfg("deepseek")
         cfg["image_search"] = "bing"
         cfg["image_qc"] = False  # 本测试只看补图门控，不测质检
+        cfg["image_query_plan"] = False
         fake = [{"url": "https://a.com/1.jpg", "title": "猫"}]
-        with mock.patch.object(app, "bing_image_search", return_value=fake), \
+        with mock.patch.object(app, "ddgs_image_search", return_value=[]), \
+             mock.patch.object(app, "bing_image_search", return_value=fake), \
              mock.patch.object(app, "save_image_ref", return_value="c" * 16), \
              mock.patch.object(app, "queue_thumb") as q:
             self.assertEqual(app.supplementary_images(cfg, "帮我找几张猫的图片", False), ["c" * 16])
@@ -736,20 +740,24 @@ class FeatureTests(unittest.TestCase):
         cfg = base_cfg("deepseek")
         cfg["image_search"] = "official"
         cfg["image_qc"] = False  # 本测试只看 og/Bing 调度，不测质检
+        cfg["image_query_plan"] = False
         og = [{"url": "https://a.com/og.jpg", "title": "", "data": b"x",
                "page": "https://p/1"}]
         bing = [{"url": "https://b.com/1.jpg", "title": "猫"}]
-        with mock.patch.object(app, "og_image_search", return_value=og), \
+        with mock.patch.object(app, "ddgs_image_search", return_value=[]), \
+             mock.patch.object(app, "og_image_search", return_value=og), \
              mock.patch.object(app, "bing_image_search", return_value=bing):
             got = app.search_supplementary(cfg, "来一张猫的图片", False, [], "deepseek")
         self.assertEqual(got, og)                   # 官方拿到图就用官方
-        with mock.patch.object(app, "og_image_search", return_value=[]), \
+        with mock.patch.object(app, "ddgs_image_search", return_value=[]), \
+             mock.patch.object(app, "og_image_search", return_value=[]), \
              mock.patch.object(app, "bing_image_search", return_value=bing) as b:
             got = app.search_supplementary(cfg, "来一张猫的图片", False, [], "deepseek")
         self.assertEqual(got, bing)                 # 官方没图则用并行跑完的 Bing
         b.assert_called_once()
         # 来源切到 tavily 时没有官方检索能力，只剩 Bing
-        with mock.patch.object(app, "og_image_search") as og_call, \
+        with mock.patch.object(app, "ddgs_image_search", return_value=[]), \
+             mock.patch.object(app, "og_image_search") as og_call, \
              mock.patch.object(app, "bing_image_search", return_value=bing):
             app.search_supplementary(cfg, "来一张猫的图片", False, [], "tavily")
         og_call.assert_not_called()
@@ -900,7 +908,7 @@ class FeatureTests(unittest.TestCase):
         app._VISION_QC_CACHE.clear()
         calls = []
 
-        def fake_score(cfg_, data, query):
+        def fake_score(cfg_, data, query, rubric=None):
             calls.append(data)
             return scores[data]
 
@@ -936,10 +944,12 @@ class FeatureTests(unittest.TestCase):
         """本会话已贴过的 URL 必须被排除：换措辞重问不该捞回同一张图。"""
         cfg = self._vision_cfg()
         cfg["image_search"] = "bing"
+        cfg["image_query_plan"] = False
         old_url = "https://old.com/same.jpg"
         new_url = "https://new.com/fresh.jpg"
         app._VISION_QC_CACHE.clear(); app._OG_CACHE.clear()
-        with mock.patch.object(app, "bing_image_search",
+        with mock.patch.object(app, "ddgs_image_search", return_value=[]), \
+             mock.patch.object(app, "bing_image_search",
                                return_value=[{"url": old_url, "title": "t"},
                                              {"url": new_url, "title": "t",
                                               "data": b"img"}]), \
@@ -958,6 +968,7 @@ class FeatureTests(unittest.TestCase):
         cfg["image_search"] = "bing"
         cfg["image_search_max"] = 2
         cfg["image_qc_rounds"] = 2
+        cfg["image_query_plan"] = False
         round1 = [{"url": "https://a.com/bad1.jpg", "title": "t"},
                   {"url": "https://a.com/bad2.jpg", "title": "t"}]
         round2 = [{"url": "https://a.com/good.jpg", "title": "t",
@@ -969,7 +980,8 @@ class FeatureTests(unittest.TestCase):
             return round2 if seen[-1] else round1
 
         app._OG_CACHE.clear()
-        with mock.patch.object(app, "bing_image_search", side_effect=fake_bing), \
+        with mock.patch.object(app, "ddgs_image_search", return_value=[]), \
+             mock.patch.object(app, "bing_image_search", side_effect=fake_bing), \
              mock.patch.object(app, "_download_image", return_value=None), \
              mock.patch.object(app, "wants_images", return_value=True), \
              mock.patch.object(app, "image_query", return_value="柴犬"), \
@@ -1076,6 +1088,93 @@ class FeatureTests(unittest.TestCase):
         bar_bridge = app.render_vision_bar(cfg, "bridge")
         self.assertIn("<b>模型桥</b>", bar_bridge)
         self.assertIn('/?vis=native', bar_bridge)
+
+    # ------------------------------------------------ 查询理解层 + LLM 评分依据
+    def test_image_plan_parses_acg_and_rubric(self):
+        """LLM 计划：口语 → 英文检索词 + ACG 判定 + 标签 + 评分依据；缓存不重问。"""
+        cfg = base_cfg("deepseek")
+        app._PLAN_CACHE.clear()
+        answer = json.dumps({"web_query": "Arisu Tendo Blue Archive art",
+                             "acg": True, "booru_tags": "aris_(blue_archive) solo",
+                             "rubric": ["必须是爱丽丝本人", "必须是立绘不是截图"]},
+                            ensure_ascii=False)
+        with mock.patch.object(app, "post_messages",
+                               return_value=([{"type": "text", "text": answer}], None),
+                               ) as post:
+            plan = app.image_plan(cfg, "天童爱丽丝的立绘", [])
+            self.assertTrue(plan["acg"])
+            self.assertEqual(plan["web_query"], "Arisu Tendo Blue Archive art")
+            self.assertEqual(len(plan["rubric"]), 2)
+            self.assertFalse(plan["fallback"])
+            plan2 = app.image_plan(cfg, "天童爱丽丝的立绘", [])
+            self.assertEqual(plan2, plan)
+            self.assertEqual(post.call_count, 1, "同一句查询不能重复调用模型")
+        app._PLAN_CACHE.clear()
+
+    def test_image_plan_fallback_on_bad_json(self):
+        """模型返回坏 JSON / 调用失败 → 退回老正则查询，不影响配图。"""
+        cfg = base_cfg("deepseek")
+        app._PLAN_CACHE.clear()
+        for answer in ("这不是 JSON", None):
+            with mock.patch.object(app, "post_messages",
+                                   side_effect=RuntimeError("429") if answer is None
+                                   else None,
+                                   return_value=(None, None) if answer is None
+                                   else ([{"type": "text", "text": answer}], None)):
+                plan = app.image_plan(cfg, "来几张歼20的图片", [])
+            self.assertTrue(plan["fallback"])
+            self.assertFalse(plan["acg"])
+            self.assertEqual(plan["rubric"], [])
+            self.assertEqual(plan["query"], "歼20")
+            self.assertTrue(plan["web_query"])
+        app._PLAN_CACHE.clear()
+
+    def test_qc_prompt_uses_rubric(self):
+        """有评分依据时提示词逐条列出，且不含原先的通用打分模板。"""
+        prompt = app._qc_prompt("歼20", ["必须是歼-20 本体", "不是游戏图标"])
+        self.assertIn("必须是歼-20 本体", prompt)
+        self.assertIn("评分依据供参考", prompt)
+        self.assertIn("只输出一个整数分数", prompt)
+        self.assertNotIn("画面主体必须是描述所指", prompt)
+
+    def test_qc_cache_key_isolated_by_rubric(self):
+        """同一张图 + 不同评分依据 → 缓存键不同，分数不会串。"""
+        url = "https://a.com/same.jpg"
+        app._VISION_QC_CACHE.clear()
+        a = app._qc_cache_key(url, ["必须是歼-20"])
+        b = app._qc_cache_key(url, ["必须是柴犬"])
+        self.assertNotEqual(a, b)
+        self.assertEqual(app._qc_cache_key(url), url)
+        app._VISION_QC_CACHE.clear()
+
+    def test_acg_uses_safebooru_and_ddgs(self):
+        """ACG 请求：safebooru（带 LLM 标签）+ ddgs 动漫限定词，两路并行。"""
+        cfg = self._vision_cfg()
+        cfg["image_search"] = "bing"
+        cfg["image_search_max"] = 2
+        plan = {"web_query": "Arisu Tendo art", "acg": True,
+                "booru_tags": "aris_(blue_archive) solo",
+                "rubric": ["必须是爱丽丝"], "query": "天童爱丽丝", "fallback": False}
+        calls = []
+        with mock.patch.object(app, "image_plan", return_value=plan), \
+             mock.patch.object(app, "ddgs_image_search",
+                               side_effect=lambda c, q, n, e: (
+                                   calls.append(q) or
+                                   ([{"url": "https://ddgs/a.jpg", "title": "a"}]))), \
+             mock.patch.object(app, "safebooru_candidates",
+                               side_effect=lambda c, q, n: (
+                                   calls.append("booru:" + q) or
+                                   [{"url": "https://booru/b.jpg", "title": "b"}])), \
+             mock.patch.object(app, "vision_score_image", return_value=9), \
+             mock.patch.object(app, "_download_image", return_value=b"img"), \
+             mock.patch.object(app, "wants_images", return_value=True), \
+             mock.patch.object(app, "image_query", return_value="天童爱丽丝"):
+            out = app.search_supplementary(cfg, "天童爱丽丝的立绘", False, [])
+        self.assertIn("Arisu Tendo art anime illustration wallpaper", calls)
+        self.assertIn("booru:aris_(blue_archive) solo", calls)
+        self.assertTrue(any("ddgs" in it["url"] for it in out))
+        self.assertTrue(any("booru" in it["url"] for it in out))
+
 
 
 if __name__ == "__main__":
