@@ -71,6 +71,14 @@ CONFIG_EXAMPLE = {
     "image_query_plan": True,
     "image_search_budget": 10,
     "image_blocked_hosts": [],
+    # 可选 Parallel Images API：provider=parallel 且 api_key 非空才启用
+    "image_search_api": {
+        "provider": "off",
+        "api_key": "",
+        "mode": "fast",
+        "timeout": 5,
+        "max_results": 10,
+    },
     "search_default": "deepseek",
     "search_providers": {
         "deepseek": {"type": "deepseek", "label": "官方"},

@@ -5,6 +5,24 @@
 
 ## 2026-12-04
 
+- **20:xx 修复多轮配图丢实体 + 多候选融合 + 可选 Parallel 图搜 + 装 Pillow**
+  （Kenny：「自己看会话、查日志找问题，查网上成熟方案」）
+  - 证据：`data/chat/13f1b665...-20261204205315.jsonl` 里「再换一张」被模型
+    直译成 `another different image`，实体全丢；根因是 `image_plan` 的
+    prompt 只喂当前一句、缓存 key 只有 text（跨会话串味）。
+  - 参考 ReCQR / LLM4CS / 通智云的会话查询改写实践：历史锚点（最近 2 轮 +
+    锚定实体）进 prompt；模型必须输出 `entity`，丢实体或命中泛词一律作废回退；
+    缓存 key 改 `(anchor, text)`，同句不同实体不再串味。
+  - 多候选：LLM 输出 2~3 条互补检索词，ddgs 前两条并行；各源按自身排名用 RRF
+    融合后再确定性过滤。仍是 10 秒硬预算。
+  - 可选 Parallel Images API（官方文档 POST /v1/images/search）：
+    `image_search_api.provider=parallel` 且填 `api_key` 才启用，`objective`
+    用用户原话 + 锚点消歧，`mode=fast` 约 1 秒 / $1 每千次；无 Key 时零调用。
+  - Pillow 13.0.0 已装（阿里云镜像可用，清华源与官方源均失败），`/i/` 恢复
+    服务端 220px 缩图，不再 302 直跳原图。
+  - 测试 54 → 60 项全通过：新增实体闸门、缓存隔离、RRF、Parallel 映射、
+    多候选并行等用例。
+
 - **20:xx 清除冗余代码并复查功能可用**
   - 删除已下线的视觉打分质检整条链路（src/app.py 原 2109-2344，15 个符号 +
     缓存/锁）：主链路早已改走确定性过滤，这些函数只被过期测试引用。

@@ -16,6 +16,13 @@
   "image_query_plan": true,
   "image_search_budget": 10,
   "image_blocked_hosts": [],
+  "image_search_api": {
+    "provider": "off",
+    "api_key": "",
+    "mode": "fast",
+    "timeout": 5,
+    "max_results": 10
+  },
   "search_default": "deepseek",
   "search_providers": {
     "deepseek": {

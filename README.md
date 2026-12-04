@@ -96,6 +96,7 @@ NokiaWeb 服务已启动
 | `image_query_plan` | `true` | 查询理解层：主模型只把口语改写成英文检索词 + ACG 判定（失败自动退回正则清洗） |
 | `image_search_budget` | `10` | 补图整体硬预算（秒），ddgs/og/safebooru 全源共用，保证不超功能机 25 秒 |
 | `image_blocked_hosts` | `[]` | 追加图源黑名单域名；内置已屏蔽壁纸农场/攻略站 |
+| `image_search_api` | 见下 | 可选 Parallel Images API（`provider` / `api_key` / `mode` / `timeout` / `max_results`）；`provider=parallel` 且填 Key 才启用，留空自动跳过 |
 | `image_og_pages` | `6` | `official` 链路最多抓几个来源页 |
 | `image_og_timeout` | `8` | `official` 整段预算（检索+抓页+下图）硬上限，秒 |
 | `image_og_search_timeout` | `8` | `official` 那一次官方检索请求的超时（秒） |
@@ -137,15 +138,17 @@ Opera Mini 4.4 没有文件上传，所以「贴图」是**图片链接**，不�
 
 ### 文字补图链路（通用搜索引擎直接贴图）
 
-1. **查询改写**：`image_query_plan` 开启时，主模型一次调用把口语请求改写成
-   `web_query`（保留限定词的检索词）+ `acg`（是否二次元）+ `booru_tags`。
-   模型**只做这一件事**——不再产「评分依据」，不再让视觉模型按依据打分
-   （那等于两个模型互相认证：搜索源没命中时壁纸图照样能打 10 分）。
-2. **一个检索词贯穿所有图源**：`web_query` 同时交给 ddgs 图片搜索、
-   safebooru（ACG 时）、og 来源页、Bing 兜底；不再出现「模型说一套、搜索搜另一套」。
-3. **检索**：通用请求 = ddgs（免费免 Key，主源）+ og（兜底）；
+1. **查询改写（带历史锚点）**：`image_query_plan` 开启时，主模型一次调用把口语请求改写成
+   `entity`（核心实体）+ `web_query`（主检索词）+ `web_queries`（2~3 条互补词）
+   + `acg` + `booru_tags`。多轮追问（「再换一张」「换一个」）会把历史里最近的用户实体
+   作为锚点写进 prompt；模型若把动作词直译成 `another different image` 这类丢实体的词，
+   闸门直接判废、回退到锚定词。缓存键是「锚点 + 当前句」，不同会话的同一句不会串。
+2. **多候选贯穿所有图源**：这组检索词同时交给 ddgs（前两条并行）、safebooru（ACG 时）、
+   og 来源页、Bing 兜底和可选的 Parallel Images API；不再出现「模型说一套、搜索搜另一套」。
+3. **检索与融合**：通用请求 = ddgs（免费免 Key，主源）+ og（兜底）；
    ACG 请求 = ddgs 动漫限定词 + safebooru 标签图两路并行。
    ddgs 首次超时/失败会**限时**用原始中文词重试一次；
+   各源按自身相关度排名，用 **RRF**（Reciprocal Rank Fusion）融合，多源都命中的图排前面。
    全部子调用跑在线程池里，任何一个卡住都不会拖死主流程。
 4. **确定性过滤**（机械、可复现，不做模型判定）：
    黑名单站点（wallpapersafari 壁纸农场、9game 攻略站等，可用
@@ -153,6 +156,9 @@ Opera Mini 4.4 没有文件上传，所以「贴图」是**图片链接**，不�
    → URL 去重 → 按搜索相关度排序取前 `image_search_max` 张。
 5. **预算**：`image_search_budget`（默认 10 秒）是整段补图的硬 deadline，
    2026-12-04 实测从原来 42.8 秒降到 4~7 秒，稳稳在功能机 25 秒硬超时内。
+6. **可选付费图搜（Parallel Images API）**：`image_search_api.provider` 设为 `parallel`
+   且填好 `api_key` 才启用；`objective` 用用户原话 + 锚定实体做消歧，`mode=fast`
+   约 1 秒、$1/千次（新账号每月有免费额度）。不配置就自动跳过，不消耗额度。
 
 旧的打分质检（`image_qc` / `image_qc_pool` / `image_qc_rounds` /
 `image_qc_timeout` / `image_qc_min_score` / `qc_backend`）及其代码已于

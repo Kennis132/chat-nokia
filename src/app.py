@@ -113,6 +113,16 @@ DEFAULT_CONFIG = {
     "image_query_plan": True,      # 查询理解层：LLM 只把口语改写成检索词 + ACG 判定
     "image_search_budget": 10,     # 补图整体硬预算（秒）—— 绝不击穿功能机 25 秒
     "image_blocked_hosts": [],     # 追加的图源黑名单域名（内置壁纸/攻略站已屏蔽）
+    # 可选付费图搜：Parallel Images API（官方 REST，fast 约 1 秒 / $1 每千次，
+    # 新账号每月有免费额度）。provider=parallel 且填 api_key 才启用；
+    # 留空自动跳过，免费图源的行为完全不变。api_key 首次部署手填，不入库。
+    "image_search_api": {
+        "provider": "off",         # off / parallel
+        "api_key": "",
+        "mode": "fast",            # fast（快且便宜）/ advanced（慢但更准）
+        "timeout": 5,
+        "max_results": 10,
+    },
     # og:image 链路参数：官方检索能一次给出 5~15 个结果页，逐页抓 og:image 再验尺寸。
     "image_og_pages": 6,           # 最多抓几个来源页（按相关度排序取前 N）
     "image_og_timeout": 8,         # 整段预算（官方检索 + 抓页 + 下图）硬上限，秒
@@ -1010,53 +1020,101 @@ def image_query(cfg: dict, text: str, history: list | None = None) -> str:
 _PLAN_CACHE: dict = {}
 _PLAN_TTL = 3600
 _PLAN_LOCK = threading.Lock()
-_PLAN_PROMPT = """你要为通用图片搜索引擎改写检索词。用户想要图片，但说法是口语化的。请输出严格的 JSON（不要代码块、不要解释）：
+# 2026-12-04 二次修复：只把当前一句交给模型时，「再换一张」会被直译成
+# "another different image"，实体全丢；缓存 key 只有 text 还会跨会话串味。
+# 参考 ReCQR / LLM4CS：首轮锚定 + 窗口化历史 + 先改写后检索，改写层独立可评估。
+_PLAN_PROMPT = """你要为通用图片搜索引擎改写检索词。用户想要图片，说法可能很口语化。
+请严格输出 JSON（不要代码块、不要解释）：
 
 {
-  "web_query": "给通用图片搜索引擎的查询语句（英文优先，含全部关键限定词，不超过 12 个词）",
+  "entity": "用户要找的核心实体。保留用户原文里的作品名/角色名/物体名，不要翻译",
+  "web_query": "主检索词：英文优先，含全部关键限定词，不超过 12 个词",
+  "web_queries": ["主检索词", "换一种角度或措辞的检索词", "中文原词或更宽泛的检索词"],
   "acg": true 或 false,
   "booru_tags": "仅当 acg=true 时给：动漫图站标签串（英文标签，2~4 个，角色名用 角色名_(作品名) 格式）；acg=false 时给空字符串"
 }
 
 规则：
-- web_query 必须保留限定词（机型/颜色/场景/动作/版本/作品名等），不要只留实体名；
-  用国际通用拼写与英文，便于搜到真图（例：「来几张帅气歼20」→ "J-20 fighter jet flying"；
-  「《星塔旅人》魔王的同人图」→ "Stella Sora Maou fanart illustration"）。
+- 历史锚点（必须保留的实体）：「%s」。最近对话：「%s」。
+- 当前请求若是「再换一张/换一个/同款/别的角度」这类延续动作、本身没有实体，
+  entity 必须沿用历史锚点里的实体，web_query 只改变角度或属性。
+  **严禁把动作词翻译成 "another different image" 这种不带实体的泛词**。
+- entity 不能为空；web_queries 给 2~3 条措辞互补的词，每条都必须保留实体。
+- web_query 必须保留限定词（机型/颜色/场景/动作/版本/作品名等），
+  用国际通用拼写便于搜到真图（「《星塔旅人》魔王的同人图」→
+  "Stella Sora Maou fanart illustration"）。
 - acg=true 仅当用户在找动漫/游戏角色、插画、二次元立绘（含角色名、作品名）；
   照片、实物、动物、新闻、景点一律 false。
 
-用户请求：「%s」"""
+当前请求：「%s」"""
+
+_GENERIC_QUERIES = (
+    "another different image", "another image", "different image",
+    "more images", "other images", "new image", "some pictures",
+)
+
+
+def _entity_tokens(value: str) -> set:
+    """实体串里抽可比较片段：中文串（含单字）/ 英数串，去掉停用字。
+
+    必须允许「歼20」这类中文+数字混合实体——只认 >=2 字中文会把
+    model 返回的「歼20」抽成空集，明明保留了实体却被闸门误杀。
+    """
+    tokens = re.findall(r"[\u4e00-\u9fff]+|[A-Za-z0-9][A-Za-z0-9_-]*",
+                        (value or "").lower())
+    return {t for t in tokens if t not in _SOLO_STOP}
+
+
+def _anchor_kept(entity: str, anchor: str) -> bool:
+    """模型给的实体必须和历史锚点有交集——丢实体的改写一律作废。"""
+    have, got = _entity_tokens(anchor), _entity_tokens(entity)
+    if not have or not got:
+        return False
+    if have & got:
+        return True
+    return any((a in b or b in a) and min(len(a), len(b)) >= 2
+               for a in have for b in got)
 
 
 def _plan_fallback(cfg: dict, text: str, history: list | None) -> dict:
-    """语言模型不可用时的兜底计划：老正则查询，无 ACG、无标签。"""
+    """模型不可用 / 改写丢实体时的兜底：老正则查询（含历史回退）。"""
     q = image_query(cfg, text, history)
-    return {"web_query": q, "acg": False, "booru_tags": "",
-            "query": q, "fallback": True}
+    return {"web_query": q, "web_queries": [q] if q else [], "entity": q,
+            "acg": False, "booru_tags": "", "query": q, "fallback": True}
 
 
 def image_plan(cfg: dict, text: str, history: list | None = None) -> dict:
-    """一次语言模型调用，产出结构化检索计划；失败退回老清洗逻辑。
+    """一次模型调用产出检索计划；历史锚点进 prompt，丢实体的改写一律作废。
 
-    返回 dict：web_query / acg / booru_tags / query / fallback。
-    query 恒为原始清洗串（沿用给日志），web_query 是唯一贯穿各图源的检索词。
-    缓存 1 小时：同一句不重复烧 token。
+    返回 dict：entity / web_query / web_queries / acg / booru_tags / query / fallback。
+    query 是含历史回退的清洗串，与 text 一起组成缓存键——同句不同实体不串味。
     """
     text = (text or "").strip()
-    raw_query = image_query(cfg, text, history)
-    if not text or not raw_query:
+    anchor = image_query(cfg, text, history)   # 本轮无实体时已回退到历史
+    if not text or not anchor:
         return _plan_fallback(cfg, text, history)
+    recent: list = []
+    for rec in reversed(history or []):
+        if isinstance(rec, dict) and rec.get("role") == "user":
+            t = _text_of(rec).strip()
+            if t and t not in recent:
+                recent.append(t[:80])
+        if len(recent) >= 2:
+            break
+    context = " | ".join(recent) or "无"
+    key = (anchor, text)
     now = time.time()
     with _PLAN_LOCK:
-        hit = _PLAN_CACHE.get(text)
+        hit = _PLAN_CACHE.get(key)
         if hit and now - hit[1] < _PLAN_TTL:
             return hit[0]
     try:
-        blocks, err = post_messages(dict(cfg, timeout=8, max_tokens=320), {
+        blocks, err = post_messages(dict(cfg, timeout=8, max_tokens=420), {
             "model": cfg.get("model"),
-            "max_tokens": 320,
+            "max_tokens": 420,
             "thinking": {"type": "disabled"},
-            "messages": [{"role": "user", "content": _PLAN_PROMPT % text[:200]}],
+            "messages": [{"role": "user", "content":
+                          _PLAN_PROMPT % (anchor[:80], context, text[:200])}],
         })
         if err or not blocks:
             raise RuntimeError(str(err or "空回答"))
@@ -1067,18 +1125,31 @@ def image_plan(cfg: dict, text: str, history: list | None = None) -> dict:
         if not isinstance(data, dict):
             raise ValueError("计划不是对象")
         wq = str(data.get("web_query") or "").strip()[:180]
+        entity = str(data.get("entity") or "").strip()[:120]
         if not wq:
             raise ValueError("web_query 为空")
+        if (not _anchor_kept(entity, anchor)
+                or any(g in wq.lower() for g in _GENERIC_QUERIES)):
+            raise ValueError("改写丢了实体：entity=%r query=%r"
+                             % (entity[:30], wq[:40]))
+        queries = [wq]
+        for q in (data.get("web_queries") or []):
+            q = str(q or "").strip()[:180]
+            if q and q not in queries:
+                queries.append(q)
+        if anchor not in queries:
+            queries.append(anchor)              # 中文原词兜底，保证原词源命中
         acg = bool(data.get("acg"))
         tags = str(data.get("booru_tags") or "").strip()[:180] if acg else ""
-        plan = {"web_query": wq, "acg": acg, "booru_tags": tags,
-                "query": raw_query, "fallback": False}
+        plan = {"web_query": wq, "web_queries": queries[:3], "entity": entity,
+                "acg": acg, "booru_tags": tags,
+                "query": anchor, "fallback": False}
     except Exception as exc:                    # noqa: BLE001 计划失败不影响配图主流程
-        print("[配图] 查询理解失败，退回关键词清洗：%s" % str(exc)[:80],
+        print("[配图] 查询理解失败/丢实体，退回关键词清洗：%s" % str(exc)[:90],
               flush=True)
         plan = _plan_fallback(cfg, text, history)
     with _PLAN_LOCK:
-        _PLAN_CACHE[text] = (plan, now)
+        _PLAN_CACHE[key] = (plan, now)
         if len(_PLAN_CACHE) > 400:
             for old in sorted(_PLAN_CACHE.items(), key=lambda kv: kv[1][1])[:200]:
                 _PLAN_CACHE.pop(old[0], None)
@@ -1246,6 +1317,77 @@ def ddgs_image_search(cfg: dict, query: str, limit: int,
         print("[配图] ddgs 图搜异常：%s: %s"
               % (type(exc).__name__, str(exc)[:70]), flush=True)
     return out
+
+
+# —— 可选图搜 API：Parallel Images（官方文档 2026-11-16 上线）——
+# POST https://api.parallel.ai/v1/images/search，x-api-key 鉴权；
+# search_queries 最多 3 条短关键词，objective 用自然语言描述画面消歧，
+# mode=fast 约 1 秒 / $1 每千次，advanced 约 3 秒 / $5 每千次。
+# 没配 provider/key 时整段跳过，不消耗额度也不影响免费图源。
+PARALLEL_IMAGE_URL = "https://api.parallel.ai/v1/images/search"
+
+
+def parallel_image_search(cfg: dict, queries: list, objective: str,
+                          limit: int, exclude: set | None = None) -> list:
+    api_cfg = cfg.get("image_search_api") or {}
+    if str(api_cfg.get("provider") or "").strip().lower() != "parallel":
+        return []
+    key = str(api_cfg.get("api_key") or "").strip()
+    if not key:
+        return []
+    qs = [str(q or "").strip()[:200] for q in (queries or [])]
+    qs = [q for q in qs if q][:3]
+    if not qs:
+        return []
+    try:
+        timeout = max(1.0, float(api_cfg.get("timeout") or 5))
+        max_results = max(1, min(20, int(api_cfg.get("max_results") or limit or 10)))
+    except (TypeError, ValueError):
+        timeout, max_results = 5.0, 10
+    payload = {
+        "search_queries": qs,
+        "objective": (objective or "")[:5000],
+        "mode": str(api_cfg.get("mode") or "fast"),
+        "advanced_settings": {"max_results": max_results},
+    }
+    req = urllib.request.Request(
+        PARALLEL_IMAGE_URL, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-api-key": key},
+        method="POST")
+    try:
+        with build_opener(str(cfg.get("proxy") or "")).open(
+                req, timeout=timeout) as resp:
+            body = json.loads(resp.read(1024 * 1024).decode("utf-8", "replace"))
+    except Exception as exc:                    # noqa: BLE001 付费源失败不能拖垮配图
+        print("[配图] Parallel 图搜异常：%s: %s"
+              % (type(exc).__name__, str(exc)[:70]), flush=True)
+        return []
+    out: list = []
+    for r in (body.get("results") or []):
+        if not isinstance(r, dict):
+            continue
+        url = str(r.get("image_url") or "").strip()
+        if not url or url in (exclude or ()):
+            continue
+        out.append({"url": url, "title": str(r.get("title") or "")[:120],
+                    "source": str(r.get("source_page_url") or ""),
+                    "width": r.get("width"), "height": r.get("height")})
+    return out[:limit]
+
+
+def _rrf_merge(*streams: list) -> list:
+    """Reciprocal Rank Fusion：多路结果按各自排名融合，同一 URL 累加分数。"""
+    scores: dict = {}
+    items: dict = {}
+    for stream in streams:
+        for rank, item in enumerate(stream or []):
+            url = item.get("url") if isinstance(item, dict) else None
+            if not url:
+                continue
+            scores[url] = scores.get(url, 0.0) + 1.0 / (60.0 + rank + 1)
+            items.setdefault(url, item)
+    return sorted(items.values(),
+                  key=lambda it: -scores.get(it.get("url"), 0.0))
 
 
 def bing_image_search(cfg: dict, query: str, limit: int,
@@ -1767,8 +1909,11 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
     - 语言模型**只负责把口语改写成检索词**（image_plan），不产 rubric、
       不再让视觉模型按 rubric 打分——那 amounted 两个模型互相认证，
       搜索源没命中时照样把壁纸站图打出 10 分，且实测耗时 42.8 秒。
-    - **一个检索词贯穿所有图源**：ddgs / safebooru / og / Bing 全用
-      plan["web_query"]，不再各说各话（旧代码 og 用正则词、ddgs 用 LLM 词）。
+    - **2~3 条互补检索词贯穿所有图源**：LLM 主词 + 备选措辞 + 中文原词，
+      ddgs / safebooru / og / Bing / 可选 Parallel 都从这一组里取。
+      历史锚点进 prompt，丢实体的改写被闸门拦下并回退（「再换一张」不再搜成
+      another different image）。
+    - 各源按自身相关度排名，用 RRF 融合后再做确定性过滤。
     - ddgs 主源：首次失败用原始关键词重试一次；全部源并行，总预算
       image_search_budget（默认 10 秒）硬顶，绝不击穿功能机 25 秒。
     - 出图只做**确定性过滤**（黑名单站点 / 尺寸 / 图标 / 去重），
@@ -1803,20 +1948,31 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
         return []
     plan = image_plan(cfg, text, history) if cfg.get("image_query_plan", True) \
         else _plan_fallback(cfg, text, history)
-    # 唯一检索词贯穿所有源；模型改写失败时退回正则清洗词。
+    # 主检索词 + 多候选：模型给 2~3 条互补词，中文原词永远兜底。
+    # 延续性请求的实体由 image_plan 的锚点闸门保证，不会各源各说各话。
     search_query = (plan["web_query"] or raw_query).strip()
+    queries = [q for q in (plan.get("web_queries") or []) if q]
+    if search_query not in queries:
+        queries.insert(0, search_query)
+    queries = queries[:3] or [raw_query]
     if not plan["fallback"]:
-        print("[配图] 检索词：%s → %s（ACG=%s）"
-              % (raw_query[:24], search_query[:60], plan["acg"]), flush=True)
+        print("[配图] 检索词：%s → %s（%d 条候选，ACG=%s）"
+              % (raw_query[:24], search_query[:48], len(queries), plan["acg"]),
+              flush=True)
 
     pool_size = max(limit * 3, limit)
     fallback = (mode == "bing") or bool(cfg.get("image_og_bing_fallback", True))
-    sources = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    api_cfg = cfg.get("image_search_api") or {}
+    api_on = (str(api_cfg.get("provider") or "").strip().lower() == "parallel"
+              and bool(str(api_cfg.get("api_key") or "").strip()))
+    sources = concurrent.futures.ThreadPoolExecutor(max_workers=6)
     try:
-        # 主源：ddgs 免费免 Key。超时/失败后用原始中文词再试一次
-        # （LLM 英文词偶尔搜空，中文原词反而命中）。
-        fut_ddgs = sources.submit(ddgs_image_search, cfg, search_query,
+        # 主源：ddgs 免费免 Key。第二条候选并行搜，扩大召回但不额外等时间。
+        fut_ddgs = sources.submit(ddgs_image_search, cfg, queries[0],
                                   pool_size, excl)
+        fut_q2 = (sources.submit(ddgs_image_search, cfg, queries[1],
+                                 pool_size, excl)
+                  if len(queries) > 1 and queries[1] != queries[0] else None)
         acg_query = ("%s anime illustration" % search_query
                      if plan["acg"] else "")
         fut_acg = sources.submit(ddgs_image_search, cfg, acg_query,
@@ -1833,10 +1989,16 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
         if not plan["acg"] and mode != "bing" and og_source_available(cfg, source):
             fut_og = sources.submit(og_image_search, cfg, search_query,
                                     pool_size, excl)
+        fut_api = (sources.submit(parallel_image_search, cfg, queries,
+                                  "用户想要：%s；必须保留实体：%s"
+                                  % (text[:200], raw_query[:80]), pool_size, excl)
+                   if api_on else None)
 
         ddgs_out: list = []
+        q2_out: list = []
         booru: list = []
         og: list = []
+        api_out: list = []
         try:
             ddgs_out = fut_ddgs.result(timeout=min(3.0, max(0.5, deadline - time.time()))) or []
         except Exception as exc:                 # noqa: BLE001
@@ -1844,7 +2006,7 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
                   % (type(exc).__name__, str(exc)[:60]), flush=True)
             # 重试也必须走线程池 + 限时：同步重试曾把 10 秒预算吃光，
             # 这正是「一直加载」的真凶（实测 ddgs 抖动时总耗时 42.8 秒）。
-            if raw_query and raw_query != search_query:
+            if raw_query and raw_query != queries[0]:
                 fut_retry = sources.submit(ddgs_image_search, cfg, raw_query,
                                            pool_size, excl)
                 try:
@@ -1852,10 +2014,15 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
                         timeout=min(3.0, max(0.5, deadline - time.time()))) or []
                 except Exception:                # noqa: BLE001
                     ddgs_out = []
+        if fut_q2 is not None:
+            try:
+                q2_out = fut_q2.result(timeout=min(3.0, max(0.5, deadline - time.time()))) or []
+            except Exception:                     # noqa: BLE001 补充源失败不影响主源
+                pass
         if fut_acg is not None:
             try:
                 ddgs_out += fut_acg.result(timeout=min(3.0, max(0.5, deadline - time.time()))) or []
-            except Exception:                     # noqa: BLE001 补充源失败不影响主源
+            except Exception:                     # noqa: BLE001
                 pass
         if fut_booru is not None:
             try:
@@ -1870,11 +2037,15 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
             except Exception as exc:              # noqa: BLE001
                 print("[配图] og 链路异常：%s: %s"
                       % (type(exc).__name__, str(exc)[:60]), flush=True)
+        if fut_api is not None:
+            try:
+                api_out = fut_api.result(timeout=min(5.0, max(0.5, deadline - time.time()))) or []
+            except Exception as exc:              # noqa: BLE001
+                print("[配图] Parallel 链路异常：%s: %s"
+                      % (type(exc).__name__, str(exc)[:60]), flush=True)
 
-        merged: list = []
-        for it in ddgs_out + booru + og:          # ddgs 相关度排序最前
-            if it not in merged:
-                merged.append(it)
+        # 各源按自身相关度排名，RRF 融合后再做确定性过滤。
+        merged = _rrf_merge(api_out, ddgs_out, q2_out, booru, og)
 
         # Bing 只在上面全空时兜底，且受剩余预算约束。
         if not merged and fallback and time.time() < deadline:
@@ -3295,7 +3466,7 @@ def main() -> int:
         img_desc = "开（最多 %d 张，缩到 %s px）" % (img_max, cfg.get("image_thumb_px"))
     else:
         img_desc = "开但未装 Pillow，只能直跳原图（可能显示为色块）"
-    print("  配图： %s；补图=通用搜索引擎 + 确定性过滤（黑名单/尺寸/去重）" % img_desc)
+    print("  配图： %s；补图=LLM 检索词 + 多源 RRF 融合 + 确定性过滤" % img_desc)
     if vision_ready(cfg):
         bridge = ("贴图默认走桥（页面可切）" if cfg.get("vision_bridge")
                   else "贴图默认走主模型多模态（页面可切桥）")
@@ -3305,8 +3476,8 @@ def main() -> int:
     # 文字提问补图走哪条链路——出图不对时先看这一行
     img_mode = str(cfg.get("image_search") or "off").strip().lower()
     img_src = {
-        "official": "官方检索→来源页 og:image",
-        "bing": "Bing 图片搜索",
+        "official": "ddgs 主源 + safebooru/og 补充 + 多候选 RRF 融合",
+        "bing": "Bing 兜底 + 多候选 RRF 融合",
         "off": "关（文字提问不配图）",
     }.get(img_mode, "关（未知取值 %s）" % img_mode)
     print("  补图： %s" % img_src)

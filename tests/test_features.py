@@ -975,10 +975,13 @@ class FeatureTests(unittest.TestCase):
 
     # ------------------------------------------------ 查询理解层
     def test_image_plan_parses_acg_and_tags(self):
-        """LLM 只产检索词 + ACG 判定 + 标签；缓存不重问。"""
+        """LLM 产实体 + 检索词 + 多候选 + ACG/标签；缓存不重问。"""
         cfg = base_cfg("deepseek")
         app._PLAN_CACHE.clear()
-        answer = json.dumps({"web_query": "Arisu Tendo Blue Archive art",
+        answer = json.dumps({"entity": "天童爱丽丝",
+                             "web_query": "Arisu Tendo Blue Archive art",
+                             "web_queries": ["Arisu Tendo Blue Archive art",
+                                             "Tendou Arisu illustration"],
                              "acg": True, "booru_tags": "aris_(blue_archive) solo"},
                             ensure_ascii=False)
         with mock.patch.object(app, "post_messages",
@@ -987,6 +990,8 @@ class FeatureTests(unittest.TestCase):
             plan = app.image_plan(cfg, "天童爱丽丝的立绘", [])
             self.assertTrue(plan["acg"])
             self.assertEqual(plan["web_query"], "Arisu Tendo Blue Archive art")
+            self.assertEqual(plan["entity"], "天童爱丽丝")
+            self.assertIn("Tendou Arisu illustration", plan["web_queries"])
             self.assertFalse(plan["fallback"])
             plan2 = app.image_plan(cfg, "天童爱丽丝的立绘", [])
             self.assertEqual(plan2, plan)
@@ -1037,6 +1042,116 @@ class FeatureTests(unittest.TestCase):
         self.assertTrue(any("ddgs" in it["url"] for it in out))
         self.assertTrue(any("booru" in it["url"] for it in out))
 
+    def test_plan_followup_keeps_anchor(self):
+        """「再换一张」不得直译成 another different image：丢实体必须回退历史。"""
+        cfg = base_cfg("deepseek")
+        app._PLAN_CACHE.clear()
+        hist = [{"role": "user", "content": [{"type": "text",
+                 "text": "搜索一张《星塔旅人》魔王的同人图"}]}]
+        bad = json.dumps({"entity": "", "web_query": "another different image",
+                          "web_queries": ["another different image"], "acg": True},
+                         ensure_ascii=False)
+        with mock.patch.object(app, "post_messages",
+                               return_value=([{"type": "text", "text": bad}], None)) as post:
+            plan = app.image_plan(cfg, "再换一张", hist)
+        self.assertTrue(plan["fallback"], "丢实体的改写必须作废")
+        self.assertIn("星塔旅人", plan["web_query"])
+        prompt = post.call_args.args[1]["messages"][0]["content"]
+        self.assertIn("星塔旅人", prompt, "历史锚点必须进 prompt")
+        app._PLAN_CACHE.clear()
+
+    def test_plan_cache_isolated_by_anchor(self):
+        """同一句「再换一张」在不同实体下不能串缓存。"""
+        cfg = base_cfg("deepseek")
+        app._PLAN_CACHE.clear()
+        hist_a = [{"role": "user", "content": [{"type": "text",
+                   "text": "搜柴犬的照片"}]}]
+        hist_b = [{"role": "user", "content": [{"type": "text",
+                   "text": "搜歼20的照片"}]}]
+        answers = [
+            json.dumps({"entity": "柴犬", "web_query": "Shiba Inu dog",
+                        "web_queries": ["Shiba Inu dog"], "acg": False}, ensure_ascii=False),
+            json.dumps({"entity": "歼20", "web_query": "J-20 fighter jet",
+                        "web_queries": ["J-20 fighter jet"], "acg": False}, ensure_ascii=False),
+        ]
+        with mock.patch.object(app, "post_messages",
+                               side_effect=[([{"type": "text", "text": a}], None)
+                                            for a in answers]):
+            pa = app.image_plan(cfg, "再换一张", hist_a)
+            pb = app.image_plan(cfg, "再换一张", hist_b)
+        self.assertEqual(pa["web_query"], "Shiba Inu dog")
+        self.assertEqual(pb["web_query"], "J-20 fighter jet")
+        app._PLAN_CACHE.clear()
+
+    def test_rrf_merge_dedup_and_rank(self):
+        """两源都命中的 URL 融合后排最前，重复 URL 只留一份。"""
+        a = [{"url": "https://a.com/1.jpg"}, {"url": "https://a.com/2.jpg"}]
+        b = [{"url": "https://a.com/2.jpg"}, {"url": "https://b.com/1.jpg"}]
+        merged = app._rrf_merge(a, b)
+        self.assertEqual(len(merged), 3)
+        self.assertEqual(merged[0]["url"], "https://a.com/2.jpg")
+
+    def test_parallel_image_search_off_by_default(self):
+        """没配 provider/key 时零调用，不消耗额度。"""
+        self.assertEqual(
+            app.parallel_image_search(base_cfg("deepseek"), ["cat"], "", 2), [])
+
+    def test_parallel_image_search_maps_results(self):
+        """按官方文档映射 image_url/title/source_page_url/尺寸，并带 objective。"""
+        cfg = base_cfg("deepseek")
+        cfg["image_search_api"] = {"provider": "parallel", "api_key": "k-test",
+                                   "mode": "fast", "timeout": 3, "max_results": 5}
+        body = json.dumps({"results": [
+            {"title": "Shiba", "image_url": "https://img.example/1.jpg",
+             "source_page_url": "https://site.example/1", "width": 1200, "height": 800}]})
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n):
+                return body.encode("utf-8")
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                self.req = req
+                return _Resp()
+
+        opener = _Opener()
+        with mock.patch.object(app, "build_opener", return_value=opener):
+            out = app.parallel_image_search(
+                cfg, ["Shiba in snow", "柴犬"], "雪地柴犬照片", 2)
+        self.assertEqual(out[0]["url"], "https://img.example/1.jpg")
+        self.assertEqual(out[0]["width"], 1200)
+        self.assertEqual(out[0]["source"], "https://site.example/1")
+        payload = json.loads(opener.req.data.decode("utf-8"))
+        self.assertEqual(payload["search_queries"], ["Shiba in snow", "柴犬"])
+        self.assertEqual(payload["objective"], "雪地柴犬照片")
+        self.assertEqual(payload["mode"], "fast")
+        self.assertEqual(opener.req.get_header("X-api-key"), "k-test")
+
+    def test_multiquery_search_uses_second_candidate(self):
+        """LLM 给多条候选时，两条都并行搜，不是只搜第一条。"""
+        cfg = base_cfg("deepseek")
+        cfg["image_search"] = "bing"
+        cfg["image_search_max"] = 2
+        plan = {"web_query": "Shiba Inu dog",
+                "web_queries": ["Shiba Inu dog", "柴犬 雪地"],
+                "entity": "柴犬", "acg": False, "booru_tags": "",
+                "query": "柴犬", "fallback": False}
+        seen = []
+        with mock.patch.object(app, "image_plan", return_value=plan), \
+             mock.patch.object(app, "ddgs_image_search",
+                               side_effect=lambda c, q, n, e: (
+                                   seen.append(q) or
+                                   [{"url": "https://a.com/%d.jpg" % len(seen)}])), \
+             mock.patch.object(app, "wants_images", return_value=True):
+            app.search_supplementary(cfg, "雪地柴犬照片", False, [])
+        self.assertIn("Shiba Inu dog", seen)
+        self.assertIn("柴犬 雪地", seen)
 
 
 if __name__ == "__main__":
