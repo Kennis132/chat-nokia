@@ -59,7 +59,7 @@ NokiaWeb 服务已启动
   联网： 开（官方服务端搜索）
   配图： 开（最多 2 张，缩到 220 px）
   识图： 默认原生多模态（页面可切到 glm-4.6v-flash 模型桥）
-  补图： LLM 检索词 → ddgs/ACG 图源 → 确定性过滤
+  补图： 通用搜索优先（来源页 og:image，pixiv 图床走 i.pixiv.re）→ 0 张才用图搜
   人设： 720 字（system_prompt 已加载）
   停止： Ctrl+C
 ```
@@ -91,10 +91,12 @@ NokiaWeb 服务已启动
 | `web_search` | `true` | 联网搜索开关。官方来源由服务端执行，tavily/exa 走客户端工具调用；改 `false` 可省钱省时 |
 | `web_search_max_uses` | `2` | tavily/exa 单条回答最多触发几次搜索；官方来源由服务端控制，不使用该值 |
 | `image_result_max` | `2` | 搜索结果配图最多几张；`0` 关闭 |
-| `image_search` | `official` | 文字提问出图模式：`official`=ddgs 图搜主源 + og 兜底、`bing`=Bing 兜底、`off`=关闭 |
+| `image_search` | `official` | 文字提问出图模式：`official`=通用搜索优先 + 图搜兜底、`bing`=Bing 兜底、`off`=关闭 |
 | `image_search_max` | `2` | 文字提问最多补几张图 |
 | `image_search_timeout` | `6` | 抓 Bing 图片结果的超时（秒，仅兜底路径） |
 | `image_query_plan` | `true` | 查询理解层：主模型只把口语改写成英文检索词 + ACG 判定（失败自动退回正则清洗） |
+| `image_web_first` | `true` | **通用搜索优先**：先用原词走官方搜索、取来源页 `og:image`；0 张才用 ddgs 图搜兜底。实测图搜对 ACG 只返回官网/攻略站配图 |
+| `image_og_pages` | `12` | 通用搜索最多抓几个来源页；6 页常全是反爬/被墙页，10~12 页才够 |
 | `image_search_budget` | `10` | 补图整体硬预算（秒），ddgs/og/safebooru 全源共用，保证不超功能机 25 秒 |
 | `image_ddgs_backend` | `bing` | ddgs 图搜后端：`bing` / `duckduckgo` / `auto`。本机实测 DuckDuckGo 直连必超时（5 秒白等），`auto` 又会因任一引擎失败整单抛错，**默认必须 bing** |
 | `image_ddgs_timeout` | `4` | 单个 ddgs 后端超时（秒），超了立刻降级，不拖住主流程 |
@@ -147,14 +149,20 @@ Opera Mini 4.4 没有文件上传，所以「贴图」是**图片链接**，不�
    + `acg` + `booru_tags`。多轮追问（「再换一张」「换一个」）会把历史里最近的用户实体
    作为锚点写进 prompt；模型若把动作词直译成 `another different image` 这类丢实体的词，
    闸门直接判废、回退到锚定词。缓存键是「锚点 + 当前句」，不同会话的同一句不会串。
-2. **多候选贯穿所有图源**：这组检索词同时交给 ddgs（前两条并行）、safebooru（ACG 时）、
-   og 来源页、Bing 兜底和可选的 Parallel Images API；不再出现「模型说一套、搜索搜另一套」。
-3. **检索与融合**：通用请求 = ddgs（免费免 Key，**显式 `bing` 后端**）+ og 兜底；
-   ACG 请求 = ddgs 动漫限定词 + safebooru 标签图。
+2. **通用搜索优先（`image_web_first`，默认开）**：先用**原词**走官方搜索拿来源页，
+   再从页面的 `og:image` / 正文图里取图。
+   - 为什么用原词：模型会把专有名词翻错（实测「星塔旅人」→ `Stargazer`，正确的
+     `Stella Sora` 反而搜不到），翻译损失只在图搜兜底时才可接受。
+   - **pixiv 图床换镜像**：`i.pximg.net` / `i.pixiv.cat` 在本机网络分别 12 / 24 秒超时，
+     统一重写到可用的 `i.pixiv.re` 并压成 540px master（原图常 3~10MB）。
+     这正是此前「ACG 的来源页 og 恒 0 命中」的真正原因，不是 og 逻辑错。
+   - `_page_fetch` 会解 gzip/deflate：部分站点无视 `Accept-Encoding` 直接压，
+     旧实现把压缩流当 HTML，永远抽不出 og。
+   - 拿到图就直接交付，**不再走图搜**；一张都没有才进入第 3 步兜底。
+3. **图搜兜底**：`image_web_first` 关闭或通用搜索 0 张时，才用 ddgs
+   （免费免 Key，**显式 `bing` 后端**）+ safebooru（ACG）+ 可选 Parallel；
+   各源按自身相关度排名，用 **RRF** 融合。
    ddgs 首次超时/失败会**限时**用原始中文词重试一次；
-   各源按自身相关度排名，用 **RRF**（Reciprocal Rank Fusion）融合，多源都命中的图排前面。
-   **主源够图就早退**：ddgs 拿到足够候选后立刻出图，不再等 og/safebooru
-   （2026-12-04 实测把补图段从 8~10 秒压到 1.4~1.7 秒）。
    全部子调用跑在线程池里，任何一个卡住都不会拖死主流程。
 4. **确定性过滤**（机械、可复现，不做模型判定）：
    黑名单站点（壁纸农场 + wallpaperaccess/hdqwalls 等壁纸站 + 攻略站，可用
@@ -162,9 +170,10 @@ Opera Mini 4.4 没有文件上传，所以「贴图」是**图片链接**，不�
    → 标题命中实体的优先（`_relevance_rank`，纯字符串匹配）→ URL 去重
    → 取前 `image_search_max` 张。**水印图库不拉黑**（699pic/freepik 等）：
    通用查询的前几张常全来自这些站，拉黑会直接 0 图。
-5. **预算**：`image_search_budget`（默认 10 秒）是整段补图的硬 deadline。
-   2026-12-04 二次优化后实测：搜图段 1.4~1.7 秒、端到端 2.4~5.4 秒，
-   此前是 8~10 秒（42.8 秒那次是 ddgs 同步重试吃光预算）。
+5. **预算**：`image_search_budget`（默认 10 秒）是整段补图的硬 deadline，
+   通用搜索与图搜共用。`_og_wave` 凑够张数就返回，不等拖满 3 秒的慢页；
+   `image_og_pages` 默认 12（实测 6 页常全是反爬/被墙页，10~12 页才够）。
+   2026-12-05 实测：ACG 请求 6.5 秒出 1~2 张 pixiv 图；非 ACG 走图搜兜底 6.3 秒 2 张。
 6. **可选付费图搜（Parallel Images API）**：`image_search_api.provider` 设为 `parallel`
    且填好 `api_key` 才启用；`objective` 用用户原话 + 锚定实体做消歧，`mode=fast`
    约 1 秒、$1/千次（新账号每月有免费额度）。不配置就自动跳过，不消耗额度。

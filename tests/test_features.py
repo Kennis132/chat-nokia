@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import importlib.util
+import gzip
 import io
 import json
 import sys
@@ -62,6 +63,14 @@ class FeatureTests(unittest.TestCase):
         self.old_image = app.IMAGE_DIR
         app.DATA_DIR = Path(self.tmp.name)
         app.IMAGE_DIR = app.DATA_DIR / "images"
+        # 出口的「能下载才贴」闸门会真发 HTTP；单测里统一放行，
+        # 它自己的行为由 test_verified_images_drops_dead_links 覆盖。
+        self._orig_verify = app._verified_images
+        self._verify = mock.patch.object(
+            app, "_verified_images",
+            side_effect=lambda cfg, items, deadline, limit: list(items or [])[:limit])
+        self._verify.start()
+        self.addCleanup(self._verify.stop)
 
     def tearDown(self) -> None:
         app.DATA_DIR = self.old_data
@@ -877,6 +886,67 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(out[0]["url"], "https://a.com/1.jpg")
         self.assertEqual(seen, ["ddgs:Pomeranian dog in snow"],
                          "搜索必须用语言模型给的检索词，不能退回正则词")
+
+    def test_verified_images_drops_dead_links(self):
+        """出口闸门：下不动 / 过小的图直接丢——贴出去只是破图。"""
+        items = [{"url": "https://dead.example/a.jpg"},
+                 {"url": "https://ok.example/b.jpg"}]
+
+        def probe(cfg, url, timeout):
+            return b"img" if "ok.example" in url else None
+
+        with mock.patch.object(app, "_probe_image", side_effect=probe):
+            out = self._orig_verify(app.DEFAULT_CONFIG, items, time.time() + 5, 2)
+        self.assertEqual([it["url"] for it in out], ["https://ok.example/b.jpg"])
+        self.assertEqual(out[0]["data"], b"img")
+
+    def test_pixiv_cdn_rewritten_to_reachable_mirror(self):
+        """pixiv 官方 CDN / i.pixiv.cat 本机超时，统一换 i.pixiv.re 并压成 540px。"""
+        src = "https://i.pximg.net/img-original/img/2025/11/29/16/47/27/138023288_p0.png"
+        self.assertEqual(
+            app._pixiv_mirror(src),
+            "https://i.pixiv.re/c/540x540_70/img-master/img/"
+            "2025/11/29/16/47/27/138023288_p0_master1200.jpg")
+        self.assertEqual(
+            app._pixiv_mirror("https://i.pixiv.cat/img-original/img/a/1_p3.jpg"),
+            "https://i.pixiv.re/c/540x540_70/img-master/img/a/1_p3_master1200.jpg")
+        # 非 pixiv 图床原样返回，避免误伤 bilibili 等可用源
+        keep = "https://i0.hdslb.com/bfs/new_dyn/x.jpg"
+        self.assertEqual(app._pixiv_mirror(keep), keep)
+
+    def test_page_fetch_decodes_gzip(self):
+        """来源页会无视 Accept-Encoding 直接压，不解压就抽不出 og:image。"""
+        raw = gzip.compress(
+            b"<html><meta property='og:image' content='https://x/a.jpg'></html>")
+        self.assertIn("og:image", app._decode_body(raw, "gzip").decode("utf-8"))
+        self.assertEqual(app._decode_body(b"plain", ""), b"plain")
+
+    def test_web_first_falls_back_to_image_search(self):
+        """通用搜索优先：有图直接交付，不调用图搜；0 张才兜底图搜。"""
+        cfg = base_cfg("deepseek")
+        cfg["image_search"] = "official"
+        cfg["image_search_max"] = 2
+        cfg["image_query_plan"] = False
+        cfg["image_web_first"] = True
+        web = [{"url": "https://i.pixiv.re/a.jpg", "title": "魔王", "data": b"x"}]
+        with mock.patch.object(app, "og_source_available", return_value=True), \
+             mock.patch.object(app, "og_image_search", return_value=web) as og, \
+             mock.patch.object(app, "ddgs_image_search",
+                               side_effect=AssertionError("有图时不该调用图搜")), \
+             mock.patch.object(app, "wants_images", return_value=True):
+            out = app.search_supplementary(cfg, "星塔旅人的同人图", False, [])
+        self.assertTrue(og.called)
+        self.assertEqual([it["url"] for it in out], ["https://i.pixiv.re/a.jpg"])
+        with mock.patch.object(app, "og_source_available", return_value=True), \
+             mock.patch.object(app, "og_image_search", return_value=[]), \
+             mock.patch.object(app, "ddgs_image_search",
+                               return_value=[{"url": "https://a.com/1.jpg", "title": "t"}]), \
+             mock.patch.object(app, "wants_images", return_value=True):
+            out2 = app.search_supplementary(cfg, "星塔旅人的同人图", False, [])
+        self.assertEqual([it["url"] for it in out2], ["https://a.com/1.jpg"])
+
+    def test_web_first_default_on(self):
+        self.assertTrue(app.DEFAULT_CONFIG.get("image_web_first"))
 
     def test_deterministic_filter_blocks_junk(self):
         """确定性过滤：黑名单站点 / 图标 / 过小尺寸 / 重复，全部机械判断。"""

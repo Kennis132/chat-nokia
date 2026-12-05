@@ -19,6 +19,7 @@ import argparse
 import base64
 import concurrent.futures
 import copy
+import gzip
 import hashlib
 import hmac
 import html
@@ -106,8 +107,9 @@ DEFAULT_CONFIG = {
     # 文字提问配图（官方图片搜索只认「用户消息带图」，纯文字驱动不了，所以另走一条路）：
     # 问句命中 image_search_keywords 里的词才补搜一次，图挂在同一条回答记录上。
     # image_search：
-    #   official = 完整链路（默认）：ddgs 图搜主源 + safebooru / 来源页 og 补充，
-    #              Bing 仅在前三路全空时兜底；所有源共用同一个 LLM 改写后的检索词。
+    #   official = 完整链路（默认）：**通用搜索取图优先**（image_web_first）→
+    #              取不到才用 ddgs 图搜兜底 + safebooru 补充，Bing 最后兜底；
+    #              所有源共用同一个 LLM 改写后的检索词。
     #   bing     = 跳过 og，其余同上
     #   off      = 关闭
     # 解析失败一律静默降级为无图，绝不影响文字回答。
@@ -115,6 +117,8 @@ DEFAULT_CONFIG = {
     "image_search_max": 2,         # 单条回答最多补几张
     "image_search_timeout": 6,     # 抓 Bing 图片结果的超时（秒，仅兜底）
     "image_query_plan": True,      # 查询理解层：LLM 只把口语改写成检索词 + ACG 判定
+    "image_web_first": True,       # 先走「通用搜索→来源页 og:image」，0 张才用图搜兜底
+                                   # （2026-12-05 实测：图搜对 ACG 只返回官网/攻略站配图）
     "image_search_budget": 10,     # 补图整体硬预算（秒）—— 绝不击穿功能机 25 秒
     # ddgs 图搜后端：本机实测 DuckDuckGo 直连必超时（5s 白等），bing 后端
     # 0.6~0.9s 稳定返回；auto 会并发两个引擎，任一失败整单抛错，等于每次先赔 5 秒。
@@ -133,7 +137,8 @@ DEFAULT_CONFIG = {
         "max_results": 10,
     },
     # og:image 链路参数：官方检索能一次给出 5~15 个结果页，逐页抓 og:image 再验尺寸。
-    "image_og_pages": 6,           # 最多抓几个来源页（按相关度排序取前 N）
+    "image_og_pages": 12,          # 最多抓几个来源页（按相关度排序取前 N）
+                                   # 2026-12-05 实测：6 页常全是反爬/被墙页，10 页才够
     "image_og_timeout": 8,         # 整段预算（官方检索 + 抓页 + 下图）硬上限，秒
     "image_og_search_timeout": 8,  # 官方检索这一次请求本身的超时（秒）
     "image_og_min_width": 300,     # og:image 最小宽度；小于它的多是站点图标
@@ -1719,11 +1724,34 @@ def official_search_pages(cfg: dict, query: str, pages: int = 6,
     return items[:max(1, pages)]
 
 
+def _decode_body(raw: bytes, encoding: str = "") -> bytes:
+    """解 gzip / deflate 响应体。
+
+    2026-12-05 实测：不少来源页会无视 Accept-Encoding 直接压（bobopic 返回
+    gzip 流），旧实现把压缩字节当 HTML 解，og:image 永远抽不出来。
+    """
+    if not raw:
+        return raw
+    low = (encoding or "").lower()
+    try:
+        if raw[:2] == b"\x1f\x8b" or "gzip" in low:
+            return gzip.decompress(raw)
+        if "deflate" in low:
+            try:
+                return zlib.decompress(raw)
+            except zlib.error:
+                return zlib.decompress(raw, -zlib.MAX_WBITS)
+    except (OSError, EOFError, zlib.error):
+        return raw
+    return raw
+
+
 def _page_fetch(url: str, cfg: dict, timeout: float) -> str:
     """抓来源页 HTML（只要 <head> 里的 meta，读满 MAX_PAGE_BYTES 就停）。"""
     headers = {
         "User-Agent": IMAGE_UA,
         "Accept": "text/html,application/xhtml+xml",
+        "Accept-Encoding": "gzip, deflate",
         "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.7,en;q=0.6",
     }
     referer = referer_of(url)
@@ -1732,7 +1760,9 @@ def _page_fetch(url: str, cfg: dict, timeout: float) -> str:
     try:
         req = urllib.request.Request(url, headers=headers)
         with build_opener(cfg.get("proxy") or "").open(req, timeout=timeout) as resp:
-            return resp.read(MAX_PAGE_BYTES).decode("utf-8", "replace")
+            raw = resp.read(MAX_PAGE_BYTES)
+            enc = resp.headers.get("Content-Encoding") or ""
+        return _decode_body(raw, enc).decode("utf-8", "replace")
     except (urllib.error.URLError, socket.timeout, TimeoutError, OSError, ValueError):
         return ""
 
@@ -1746,6 +1776,30 @@ def _og_meta_image(page: str) -> str:
         if m:
             return html.unescape(m.group(1)).strip()
     return ""
+
+
+_PIXIV_CDN_HOSTS = ("i.pximg.net", "i.pixiv.cat", "i-pximg.pixiv.re", "pixiv.cat")
+_PIXIV_ORIG_RE = re.compile(r"/img-original/img/(.+?)_p(\d+)\.(?:png|jpg|jpeg|gif)$", re.I)
+
+
+def _pixiv_mirror(url: str) -> str:
+    """pixiv 图床换到本机可达的镜像，并把原图路径压成 540px master。
+
+    2026-12-05 实测（本机网络）：
+      i.pximg.net（官方 CDN）12 秒超时、www.pixiv.net 12 秒超时、
+      i.pixiv.cat 24 秒超时；**i.pixiv.re 200 / 52KB / 4.2 秒可用**。
+    通用搜索命中的来源页（pttcomics 等）og:image 正指向被墙的那些域名，
+    这正是旧逻辑「ACG 的来源页 og 恒 0 命中」的真正原因。
+    原图常 3~10MB，功能机端只要 540px，顺带省流量。
+    """
+    u = (url or "").strip()
+    if not u:
+        return u
+    host = urlparse(u).netloc.lower().split(":")[0]
+    if host not in _PIXIV_CDN_HOSTS:
+        return u
+    u = u.replace(host, "i.pixiv.re", 1)
+    return _PIXIV_ORIG_RE.sub(r"/c/540x540_70/img-master/img/\1_p\2_master1200.jpg", u)
 
 
 def _probe_image(cfg: dict, url: str, timeout: float) -> bytes | None:
@@ -1860,11 +1914,13 @@ def _page_og_image(cfg: dict, page: dict, deadline: float) -> dict | None:
         return None
 
     meta = _og_meta_image(body)
-    meta_url = valid_image_url(urljoin(page["url"], meta)) if meta else None
+    meta_url = _pixiv_mirror(valid_image_url(urljoin(page["url"], meta))) if meta else None
     allow_body = bool(cfg.get("image_og_page_images", True))
     best: tuple = (0, "", b"")            # (面积, url, 字节)
     tries = 0
-    for img in page_image_candidates(body, page["url"], allow_body):
+    # pixiv 图床统一换镜像（官方 CDN 本机不通），否则候选全是死链。
+    for img in [_pixiv_mirror(u) for u in
+                page_image_candidates(body, page["url"], allow_body)]:
         if _og_junk(img):
             continue
         left = deadline - time.time()
@@ -1912,9 +1968,9 @@ def og_image_search(cfg: dict, query: str, limit: int,
 
     deadline = now + _og_budget(cfg)
     try:
-        pages_want = max(1, int(cfg.get("image_og_pages") or 6))
+        pages_want = max(1, int(cfg.get("image_og_pages") or 12))
     except (TypeError, ValueError):
-        pages_want = 6
+        pages_want = 12
     try:
         search_timeout = float(cfg.get("image_og_search_timeout") or 8)
     except (TypeError, ValueError):
@@ -1934,7 +1990,8 @@ def og_image_search(cfg: dict, query: str, limit: int,
         if len(found) >= limit or time.time() >= deadline:
             break
         wave = pages[start:start + 6]
-        got = [g for g in _og_wave(cfg, wave, deadline) if g["url"] not in excl]
+        got = [g for g in _og_wave(cfg, wave, deadline, limit - len(found))
+               if g["url"] not in excl]
         found.extend(got)
         for item in got:
             print("[配图] og:image 命中：%s" % item["page"][:70], flush=True)
@@ -1951,8 +2008,12 @@ def og_image_search(cfg: dict, query: str, limit: int,
     return found
 
 
-def _og_wave(cfg: dict, pages: list, deadline: float) -> list:
-    """一批页面并发抓（保持原有的相关度顺序返回）。"""
+def _og_wave(cfg: dict, pages: list, deadline: float, want: int = 0) -> list:
+    """一批页面并发抓（保持原有的相关度顺序返回）。
+
+    want > 0 时凑够张数立刻返回，不等慢页：实测每批里总有 1~2 个站点要拖满
+    3 秒，而前两张常常 0.5 秒内就有了。
+    """
     if not pages:
         return []
     slots: list = [None] * len(pages)
@@ -1968,6 +2029,8 @@ def _og_wave(cfg: dict, pages: list, deadline: float) -> list:
                     slots[idx] = fut.result()
                 except Exception:               # noqa: BLE001 单页失败不影响其它页
                     slots[idx] = None
+                if want and sum(1 for s in slots if s) >= want:
+                    break
         except concurrent.futures.TimeoutError:
             pass                                # 到点就走人，用已拿到的
     finally:
@@ -2042,6 +2105,45 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
               and bool(str(api_cfg.get("api_key") or "").strip()))
     sources = concurrent.futures.ThreadPoolExecutor(max_workers=6)
     try:
+        # —— 第一波 A：通用搜索优先（2026-12-05 按 Kenny 要求加的）——
+        # 实测同一个 ACG 请求：图搜引擎（bing 后端）0.9 秒返回 9 张，全部是
+        # 官网 banner（webusstatic.yo-star.com）和攻略站截图；而通用搜索返回的
+        # 来源页（pttcomics 等）og:image 直接指向 pixiv 原图。
+        # 所以先走「搜索页→og:image」，拿到图就交付；一张都没有才用图搜兜底。
+        web_first = bool(cfg.get("image_web_first", True))
+        # 通用搜索用**原词**，不用模型改写词：模型会把专有名词翻错
+        # （实测「星塔旅人」→ "Stargazer"，正确的 Stella Sora 反而搜不到）。
+        # 中文原词交给通用搜索本身没问题，翻译损失只在图搜兜底时才需要。
+        web_query = (plan.get("query") or raw_query or search_query).strip()
+        if (web_first and mode != "bing" and time.time() < deadline
+                and og_source_available(cfg, source)):
+            print("[配图] 通用搜索原词：%s" % web_query[:40], flush=True)
+            fut_web = sources.submit(og_image_search, cfg, web_query,
+                                     pool_size, excl)
+            try:
+                # 等它比自己内部的 og 预算多 1 秒：内部是「从线程启动算 8 秒」，
+                # 外层正好等 8 秒会在它刚要收尾时抛 TimeoutError，把已拿到的图丢掉
+                # （2026-12-05 实测：日志打出「拿到 1 张」但结果被判超时，最后落到 Bing）。
+                web = fut_web.result(timeout=min(_og_budget(cfg) + 1.0,
+                                                 max(0.5, deadline - time.time()))) or []
+            except Exception as exc:              # noqa: BLE001
+                print("[配图] 通用搜索取图异常：%s: %s"
+                      % (type(exc).__name__, str(exc)[:60]), flush=True)
+                web = []
+            if web:
+                kept = deterministic_filter(
+                    _relevance_rank(web, web_query, search_query), cfg, excl, limit)
+                if kept:
+                    print("[配图] 出图 %d 张「%s」（%.1fs，通用搜索命中）"
+                          % (len(kept), search_query[:24], time.time() - started),
+                          flush=True)
+                    return kept
+                # 过滤全丢时把落选的来源打出来：多数是 .gif 表情包/图标，
+                # 没有这行日志就只能看到「拿到 N 张却出 0 张」。
+                print("[配图] 通用搜索 %d 张全被机械过滤：%s"
+                      % (len(web), ", ".join(sorted({
+                          (urlparse(it["url"]).hostname or "?")
+                          for it in web})[:5])), flush=True)
         # 主源：ddgs 免费免 Key。第二条候选并行搜，扩大召回但不额外等时间。
         fut_ddgs = sources.submit(ddgs_image_search, cfg, queries[0],
                                   pool_size, excl)
@@ -2104,10 +2206,13 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
         kept = deterministic_filter(
             _relevance_rank(primary, search_query, raw_query), cfg, excl, limit)
         if len(kept) >= limit:
-            print("[配图] 出图 %d 张「%s」（%.1fs，主源命中）"
-                  % (len(kept), search_query[:24], time.time() - started),
-                  flush=True)
-            return kept
+            kept = _verified_images(cfg, kept, deadline, limit)
+            if len(kept) >= limit:
+                print("[配图] 出图 %d 张「%s」（%.1fs，主源命中）"
+                      % (len(kept), search_query[:24], time.time() - started),
+                      flush=True)
+                return kept
+        primary = kept
 
         # —— 第二波：主源不够才提交并等待补充源 ——
         # safebooru 实测 20.7 秒才响应，给再多预算也等不到，只当最后的补充。
@@ -2130,8 +2235,9 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
             except Exception as exc:              # noqa: BLE001
                 print("[配图] safebooru 异常：%s: %s"
                       % (type(exc).__name__, str(exc)[:60]), flush=True)
-        # ACG 的来源页 og 实测 0 命中、白等 5 秒，跳过；ddgs + safebooru 已覆盖。
-        if (not plan["acg"] and mode != "bing" and time.time() < deadline
+        # 通用搜索已经在第一波 A 试过（web_first）；没开时才在这里补，
+        # 并且不再按 ACG 跳过——pixiv 系来源页正是靠这条才能取到。
+        if (not web_first and mode != "bing" and time.time() < deadline
                 and og_source_available(cfg, source)):
             fut_og = sources.submit(og_image_search, cfg, search_query,
                                     pool_size, excl)
@@ -2162,6 +2268,8 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
             print("[配图] 确定性过滤后无可用图，查询：%s（%.1fs）"
                   % (search_query[:30], time.time() - started), flush=True)
         else:
+            # 出口再验一次下载：宁可少贴，也不贴破图。
+            kept = _verified_images(cfg, kept, deadline, limit)
             print("[配图] 出图 %d 张「%s」（%.1fs）"
                   % (len(kept), search_query[:24], time.time() - started),
                   flush=True)
@@ -2170,6 +2278,42 @@ def search_supplementary(cfg: dict, text: str, has_user_image: bool,
         # 不等待超时线程；顺便取消还没开始的补充任务（早退时 og/booru 往往
         # 刚提交就被放弃，留着它们白跑只会占带宽）。
         sources.shutdown(wait=False, cancel_futures=True)
+
+
+def _verified_images(cfg: dict, items: list, deadline: float, limit: int) -> list:
+    """只留「真能下载」的图：下不动 / 过小的候选直接丢弃。
+
+    2026-12-05 实测：ddgs 结果里混着 588ku（本机 DNS 解析失败）和 sakuranovel
+    （403 防盗链），贴出去页面只能是破图，真机上等价于没图。
+    下载到的字节顺手塞进 item["data"]，缩图不用再下一遍；已带 data 的直接放行。
+    """
+    if not items:
+        return []
+    slots: list = [None] * len(items)
+    todo: dict = {}
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(items)))
+    try:
+        for n, it in enumerate(items):
+            if it.get("data"):
+                slots[n] = it
+                continue
+            todo[pool.submit(_probe_image, cfg, it["url"],
+                             min(2.5, max(1.0, deadline - time.time())))] = n
+        try:
+            for fut in concurrent.futures.as_completed(
+                    todo, timeout=max(0.5, deadline - time.time())):
+                n = todo[fut]
+                try:
+                    data = fut.result()
+                except Exception:               # noqa: BLE001 单张失败不影响其它
+                    data = None
+                if data:
+                    slots[n] = dict(items[n], data=data)
+        except concurrent.futures.TimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return [s for s in slots if s][:max(1, limit)]
 
 
 def attach_images(cfg: dict, items: list) -> list:

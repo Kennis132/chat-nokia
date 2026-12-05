@@ -3,6 +3,35 @@
 > 新条目在最上面。日期均为 2026 年（本机时区 UTC+8）。
 > 详见 docs/ 下的专题文档与 git log。
 
+## 2026-12-05
+
+- **11:5x 通用搜索优先取图 + pixiv 图床重写 + 修 gzip 解压**
+  （Kenny：「为什么通用搜索能查到 pixiv 插画，图搜经 LLM 转述后只有无关内容」）
+  - 实测根因三条：① 图搜引擎（bing 后端）对 `Stella Sora Maou fanart` 返回的
+    9 张全是官网 banner（webusstatic.yo-star.com）和攻略站截图，0 张角色图；
+    ② 代码里 `not plan["acg"]` 恰好把「搜索页→og:image」这条路对 ACG 关掉了，
+    而 ddgs 拿满 2 张就早退，兜底根本轮不到；③ 来源页 og:image 指向的
+    `i.pximg.net`（12s 超时）/ `i.pixiv.cat`（24s 超时）在本机网络不通，
+    只有 `i.pixiv.re` 可用（200 / 52KB / 4.2s）——这才是「ACG og 恒 0 命中」的真相。
+  - **新增 `image_web_first`（默认 true）**：先用**原词**走官方搜索取来源页图，
+    拿到就交付；0 张才用 ddgs 图搜兜底。原词而不是模型词，因为模型把
+    「星塔旅人」翻成了 `Stargazer`（正确为 Stella Sora），搜索词本身就错了。
+  - **`_pixiv_mirror()`**：pixiv 官方 CDN / i.pixiv.cat 统一换 `i.pixiv.re`，
+    原图路径压成 540px master（原图常 3~10MB）。非 pixiv 图床不动。
+  - **`_page_fetch` 解 gzip/deflate**：部分站点无视 `Accept-Encoding` 直接压，
+    旧实现把压缩流当 HTML，永远抽不出 og。
+  - **`_og_wave` 凑够即返回**，不等拖满 3 秒的慢页；`image_og_pages` 6 → 12。
+  - **出口加「能下载才贴」闸门 `_verified_images`**：实测 ddgs 结果里混着
+    588ku（本机 DNS 解析失败）、sakuranovel（403 防盗链），贴出去只是破图，
+    真机上等价于没图。现在交付前统一探一次，拿到字节顺带塞进 `item["data"]`。
+  - **修超时边界**：外层原先正好等 og 内部预算 8 秒，会在它刚要收尾时抛
+    `TimeoutError`，把已拿到的图丢掉再落到 Bing 兜底（日志里「拿到 N 张却出 0 张」）。
+    现在外层多等 1 秒。
+  - 验证：单测 64 → **73 项全过**；实测 ACG 请求连续两次都是
+    **5.1s / 7.7s 出 2 张**，其中一张肉眼核验为**正确的星塔旅人魔王 pixiv 插画**
+    （`i.pixiv.re/.../138023288_p0_master1200.jpg`，427×540），
+    另一张是 bilibili 的角色表情包展示图；柴犬等非 ACG 请求走图搜兜底 6~10s 出 1~2 张。
+
 ## 2026-12-04
 
 - **22:2x token 审计：补用量观测 + 历史护栏 + 去掉早退后白跑的模型调用**

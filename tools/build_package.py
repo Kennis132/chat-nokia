@@ -70,6 +70,7 @@ CONFIG_EXAMPLE = {
     "image_search_max": 2,
     "image_search_timeout": 6,
     "image_query_plan": True,
+    "image_web_first": True,
     "image_search_budget": 10,
     "image_ddgs_backend": "bing",
     "image_ddgs_timeout": 4,
